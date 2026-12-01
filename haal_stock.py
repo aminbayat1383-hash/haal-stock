@@ -25,7 +25,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "1.4"
+VERSION = "1.5"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -278,6 +278,14 @@ def journal_files(folder):
     return sorted(os.path.join(folder, n) for n in names if n.startswith("journal-") and ".jsonl" in n)
 
 
+class SaveError(Exception):
+    """a change could not be written to the shared folder (nothing was saved)"""
+
+
+class FolderMissing(Exception):
+    """the data folder is not reachable (e.g. Google Drive is not running)"""
+
+
 class DB:
     """
     Sync-friendly storage for a Google Drive (or any shared) folder.
@@ -313,6 +321,9 @@ class DB:
         return sig
 
     def reload(self):
+        if not os.path.isdir(self.folder):
+            # never replace the data with an empty view just because the folder went away
+            raise FolderMissing(self.folder)
         con = sqlite3.connect(":memory:", isolation_level=None)
         con.row_factory = sqlite3.Row
         con.executescript(SCHEMA)
@@ -356,6 +367,8 @@ class DB:
         self.load_settings()
 
     def changed_elsewhere(self):
+        if not os.path.isdir(self.folder):
+            return False
         return self._signature(True) != self.sig
 
     # ---- basics
@@ -488,10 +501,12 @@ class _Tx:
         if et is None:
             try:
                 if self.ops:
+                    if not os.path.isdir(self.db.folder):
+                        raise FolderMissing(self.db.folder)
                     self.db._append(self.ops, self.desc)
-            except Exception:
+            except Exception as e:
                 self.db.con.execute("ROLLBACK")
-                raise
+                raise SaveError(str(e))
             self.db.con.execute("COMMIT")
         else:
             self.db.con.execute("ROLLBACK")
@@ -960,14 +975,22 @@ class App(tk.Tk):
 
     # ---------------------------------------------------------------- data file
     def open_db(self, folder, first=False):
+        local_default = os.path.normcase(os.path.abspath(folder)) == os.path.normcase(os.path.abspath(default_data_dir()))
+        while first and not local_default and not os.path.isdir(folder):
+            # e.g. Google Drive is not running yet: G:\ does not exist. Never fall back to an empty local folder.
+            if not messagebox.askretrycancel(
+                    APP_TITLE, "پوشه‌ی داده در دسترس نیست:\n%s\n\nبرنامه‌ی Google Drive را باز کنید، چند ثانیه صبر کنید "
+                               "و «Retry» را بزنید.\n(Cancel = بستن برنامه)" % folder):
+                self.destroy()
+                sys.exit(0)
         try:
             db = DB(folder, pc_id(self.local), self.user_name())
         except Exception as e:
             messagebox.showerror(APP_TITLE, "باز کردن پوشه‌ی داده ممکن نشد:\n%s\n\n%s" % (folder, e))
             if not first:
                 return False
-            folder = default_data_dir()
-            db = DB(folder, pc_id(self.local), self.user_name())
+            self.destroy()
+            sys.exit(1)
         self.db = db
         self.local["data_dir"] = folder
         save_local(self.local)
@@ -990,6 +1013,18 @@ class App(tk.Tk):
             messagebox.showinfo(APP_TITLE, "%d عطر از لیست برنامه‌ی لیبل اضافه شد.\n"
                                            "موجودی‌ها صفر است؛ از «ورود اکسل موجودی» یا ویرایش هر عطر وارد کنید." % n)
         return True
+
+    def report_callback_exception(self, exc, val, tb):
+        if isinstance(val, (SaveError, FolderMissing)):
+            try:
+                self.update_sync_status(force=True)
+            except Exception:
+                pass
+            messagebox.showerror(APP_TITLE, "این کار ذخیره نشد.\n\nپوشه‌ی داده در Google Drive در دسترس نیست "
+                                            "(برنامه‌ی Google Drive باز نیست یا قطع شده).\n"
+                                            "Google Drive را باز کنید و همین کار را دوباره انجام دهید.")
+            return
+        super().report_callback_exception(exc, val, tb)
 
     def user_name(self):
         return (self.local.get("user_name") or "").strip() or computer_name()
@@ -1020,6 +1055,12 @@ class App(tk.Tk):
         self.update_idletasks()
         try:
             self.db.reload()
+        except FolderMissing:
+            self.update_sync_status(force=True)
+            messagebox.showwarning(APP_TITLE, "پوشه‌ی داده در دسترس نیست. برنامه‌ی Google Drive را باز کنید و دوباره "
+                                              "«همگام‌سازی» را بزنید.\n(اطلاعاتی که روی صفحه است همان آخرین داده‌ی "
+                                              "خوانده‌شده است.)", parent=self)
+            return
         except Exception as e:
             messagebox.showerror(APP_TITLE, "خواندن داده ممکن نشد:\n%s" % e, parent=self)
         self.refresh()
@@ -1034,8 +1075,11 @@ class App(tk.Tk):
     def on_focus(self, e):
         # another computer may have changed the shared data: refresh when coming back to the window
         if e.widget is self and (datetime.datetime.now() - self._last_refresh).seconds > 5:
-            if self.db.changed_elsewhere():
-                self.db.reload()
+            try:
+                if self.db.changed_elsewhere():
+                    self.db.reload()
+            except Exception:
+                pass
             self.refresh()
 
     # ---------------------------------------------------------------- layout
