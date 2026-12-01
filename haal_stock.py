@@ -2649,7 +2649,13 @@ def selftest():
     n = db.seed_from_labels()
     rows = perfume_rows(db)
     db2 = DB(d, "other")
-    ok = n > 900 and len(rows) == n and db2.one("SELECT COUNT(*) c FROM perfumes")["c"] == n
+    try:
+        png = ChipRenderer(20).strip([{"name": "رو به اتمام", "color": "#B3261E"}, {"name": "VIP", "color": "#2E7D46"}])
+        chips_ok = bool(png) and len(png) > 300
+    except Exception as e:
+        print("chips error", e)
+        chips_ok = False
+    ok = n > 900 and len(rows) == n and db2.one("SELECT COUNT(*) c FROM perfumes")["c"] == n and chips_ok
     print("selftest", "OK" if ok else "FAIL", n, len(rows))
     sys.exit(0 if ok else 1)
 
