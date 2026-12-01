@@ -25,7 +25,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "1.1"
+VERSION = "1.2"
 P = L.P
 _DIGITS = L._DIGITS
 

@@ -52,11 +52,44 @@ jobs:
           name: HaalStock-Mac-${{ matrix.arch }}
           path: HaalStock-Mac-${{ matrix.arch }}.zip
 
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install pyinstaller openpyxl xlrd pypdf
+      - name: Build exe
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name HaalStock --icon icon.ico
+          --add-data "perfumes.json;." --add-data "fonts;fonts"
+          --hidden-import openpyxl --hidden-import xlrd --hidden-import pypdf --hidden-import haal_assets
+          --hidden-import haal_labels --exclude-module haal_labelgen
+          haal_stock.py
+      - name: Self test
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\HaalStock.exe -ArgumentList "--selftest" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "selftest failed: $($p.ExitCode)" }
+          "selftest OK"
+      - name: Zip
+        shell: pwsh
+        run: |
+          Copy-Item "windows\راهنما.txt" dist\
+          Compress-Archive -Path dist\HaalStock.exe, "dist\راهنما.txt" -DestinationPath HaalStock-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HaalStock-Windows
+          path: HaalStock-Windows.zip
+
   release:
-    needs: mac
+    needs: [mac, windows]
     if: always()
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: out
@@ -66,7 +99,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la out
-          TAG="v1.1-build${{ github.run_number }}"
-          gh release create "$TAG" out/*.zip --repo "${{ github.repository }}" \
-            --title "Haal Stock $TAG" \
-            --notes "نسخه‌ی مک برنامه‌ی کنترل موجودی. AppleSilicon برای مک‌های M1 به بعد، Intel برای مک‌های قدیمی‌تر."
+          VER=$(python3 -c "import re;print(re.search(r'^VERSION = \"([^\"]+)\"', open('haal_stock.py', encoding='utf-8').read(), re.M).group(1))")
+          TAG="v$VER"
+          # notes = this version's section of CHANGELOG.md
+          python3 - "$VER" > notes.md <<'PY'
+          import re, sys
+          v = sys.argv[1]
+          t = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(r"^## " + re.escape(v) + r"\s*\n(.*?)(?=^## |\Z)", t, re.M | re.S)
+          body = m.group(1).strip() if m else "تغییرات این نسخه در CHANGELOG.md"
+          print(body)
+          print()
+          print("---")
+          print("**دانلود:** ویندوز ← `HaalStock-Windows.zip` · مک M1 به بعد ← `HaalStock-Mac-AppleSilicon.zip` · مک اینتل ← `HaalStock-Mac-Intel.zip`")
+          PY
+          if gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+            gh release upload "$TAG" out/*.zip --clobber --repo "${{ github.repository }}"
+            gh release edit "$TAG" --notes-file notes.md --title "Haal Stock $VER" --latest --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" out/*.zip --title "Haal Stock $VER" --notes-file notes.md --latest --repo "${{ github.repository }}"
+          fi
