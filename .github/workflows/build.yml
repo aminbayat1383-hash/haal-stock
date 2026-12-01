@@ -27,7 +27,7 @@ jobs:
       - name: Check Tk
         run: python -c "import tkinter, platform; print(tkinter.TkVersion, platform.machine())"
       - name: Install
-        run: python -m pip install pyinstaller openpyxl xlrd pypdf
+        run: python -m pip install pyinstaller openpyxl xlrd pypdf pillow uharfbuzz fonttools
       - name: Build app
         run: |
           pyinstaller --noconfirm --windowed --name "Haal Stock" \
@@ -35,7 +35,7 @@ jobs:
             --osx-bundle-identifier com.haalperfumes.stock \
             --add-data "perfumes.json:." --add-data "fonts:fonts" \
             --hidden-import openpyxl --hidden-import xlrd --hidden-import pypdf --hidden-import haal_assets \
-            --hidden-import haal_labels --exclude-module haal_labelgen \
+            --hidden-import haal_labels --exclude-module haal_labelgen --collect-all uharfbuzz --hidden-import fontTools.pens.basePen --hidden-import PIL.ImageChops \
             haal_stock.py
           codesign --force --deep --sign - "dist/Haal Stock.app"
       - name: Smoke test
@@ -60,13 +60,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install
-        run: python -m pip install pyinstaller openpyxl xlrd pypdf
+        run: python -m pip install pyinstaller openpyxl xlrd pypdf pillow uharfbuzz fonttools
       - name: Build exe
         run: >
           pyinstaller --noconfirm --onefile --windowed --name HaalStock --icon icon.ico
           --add-data "perfumes.json;." --add-data "fonts;fonts"
           --hidden-import openpyxl --hidden-import xlrd --hidden-import pypdf --hidden-import haal_assets
-          --hidden-import haal_labels --exclude-module haal_labelgen
+          --hidden-import haal_labels --exclude-module haal_labelgen --collect-all uharfbuzz --hidden-import fontTools.pens.basePen --hidden-import PIL.ImageChops
           haal_stock.py
       - name: Self test
         shell: pwsh

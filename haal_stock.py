@@ -25,7 +25,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "1.2"
+VERSION = "1.3"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -210,7 +210,7 @@ CREATE TABLE IF NOT EXISTS perfumes(code TEXT PRIMARY KEY, name TEXT, brand TEXT
 CREATE TABLE IF NOT EXISTS suppliers(id TEXT PRIMARY KEY, name TEXT UNIQUE, contact TEXT,
     phone TEXT, other TEXT, address TEXT, lead_days TEXT, min_order TEXT, notes TEXT);
 CREATE TABLE IF NOT EXISTS tags(id TEXT PRIMARY KEY, name TEXT UNIQUE, color TEXT,
-    multiplier REAL DEFAULT 1, notes TEXT);
+    multiplier REAL DEFAULT 1, notes TEXT, rule_field TEXT, rule_op TEXT, rule_value REAL);
 CREATE TABLE IF NOT EXISTS perfume_tags(code TEXT, tag_id TEXT, PRIMARY KEY(code, tag_id));
 CREATE TABLE IF NOT EXISTS prices(id TEXT PRIMARY KEY, code TEXT, supplier_id TEXT,
     price REAL, date TEXT, note TEXT);
@@ -403,6 +403,17 @@ class DB:
         return float(volume) * self.par(p, "density")
 
     # ---- seed
+    def seed_auto_tags(self):
+        if self.settings.get("auto_tags_seeded"):
+            return
+        with self.tx() as con:
+            for name, color, field, op, val in (("رو به اتمام", "#B3261E", "potential", "<", 150.0),
+                                                ("موجودی زیاد", "#2E7D46", "potential", ">", 1000.0)):
+                con.execute("INSERT OR IGNORE INTO tags(id, name, color, multiplier, notes, rule_field, rule_op, rule_value) "
+                            "VALUES(?,?,?,?,?,?,?,?)", (new_id(), name, color, 1.0, "تگ خودکار (نمونه)", field, op, val))
+            con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('auto_tags_seeded', '1')")
+        self.load_settings()
+
     def seed_from_labels(self):
         if self.one("SELECT COUNT(*) c FROM perfumes")["c"]:
             return 0
@@ -455,13 +466,44 @@ class _Tx:
 
 
 # --------------------------------------------------------------------------- domain helpers
+RULE_FIELDS = (("edged", "موجودی ادج‌شده"), ("oil", "موجودی اویل"), ("potential", "کل اگر ادج شود"),
+               ("price", "آخرین قیمت خرید"))
+RULE_FIELD_NAME = dict(RULE_FIELDS)
+RULE_FIELD_CODE = {v: k for k, v in RULE_FIELDS}
+RULE_OPS = (("<", "کمتر از"), (">", "بیشتر از"))
+RULE_OP_NAME = dict(RULE_OPS)
+RULE_OP_CODE = {v: k for k, v in RULE_OPS}
+MANUAL_RULE = "دستی (بدون قانون)"
+
+
+def is_auto(t):
+    return bool(t["rule_field"]) and t["rule_value"] is not None
+
+
+def rule_text(t):
+    if not is_auto(t):
+        return "دستی"
+    unit = "" if t["rule_field"] == "price" else " گرم"
+    val = fmt_money(t["rule_value"]) if t["rule_field"] == "price" else fmt_g(t["rule_value"])
+    return "%s %s %s%s" % (RULE_FIELD_NAME.get(t["rule_field"], t["rule_field"]),
+                           RULE_OP_NAME.get(t["rule_op"], "بیشتر از"), val, unit)
+
+
+def rule_match(t, values):
+    v = values.get(t["rule_field"])
+    if v is None:
+        return False
+    return v < t["rule_value"] if t["rule_op"] == "<" else v > t["rule_value"]
+
+
 def perfume_rows(db):
     """All perfumes with supplier name, tags, last prices and computed numbers."""
     sup = {r["id"]: r for r in db.q("SELECT * FROM suppliers")}
     tags = {r["id"]: r for r in db.q("SELECT * FROM tags")}
+    auto = sorted([t for t in tags.values() if is_auto(t)], key=lambda t: t["name"])
     ptags = {}
     for r in db.q("SELECT code, tag_id FROM perfume_tags"):
-        if r["tag_id"] in tags:
+        if r["tag_id"] in tags and not is_auto(tags[r["tag_id"]]):
             ptags.setdefault(r["code"], []).append(tags[r["tag_id"]])
     prices = {}
     for r in db.q("SELECT * FROM prices ORDER BY date, id"):
@@ -471,9 +513,11 @@ def perfume_rows(db):
         d = dict(p)
         d["supplier"] = sup[p["supplier_id"]]["name"] if p["supplier_id"] in sup else ""
         d["supplier_row"] = sup.get(p["supplier_id"])
-        d["tags"] = sorted(ptags.get(p["code"], []), key=lambda t: t["name"])
         d["prices"] = prices.get(p["code"], [])
         d["potential"] = db.potential(p)
+        vals = {"edged": p["edged"] or 0, "oil": p["oil"] or 0, "potential": d["potential"],
+                "price": d["prices"][-1]["price"] if d["prices"] else None}
+        d["tags"] = [t for t in auto if rule_match(t, vals)] + sorted(ptags.get(p["code"], []), key=lambda t: t["name"])
         d["ratio"] = db.par(p, "alcohol_ratio")
         mult = max([t["multiplier"] or 1 for t in d["tags"]] or [1.0])
         d["mult"] = mult
@@ -600,6 +644,171 @@ def parse_site_sales(path):
     return out
 
 
+# --------------------------------------------------------------------------- coloured tag chips
+def _hex_rgb(c, default=(184, 115, 51)):
+    try:
+        c = (c or "").strip().lstrip("#")
+        if len(c) == 3:
+            c = "".join(ch * 2 for ch in c)
+        return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+    except (ValueError, TypeError):
+        return default
+
+
+def tag_color(t):
+    c = (t["color"] if t else "") or ""
+    return "#%02X%02X%02X" % _hex_rgb(c)
+
+
+class ChipRenderer:
+    """
+    Draws tag names as coloured rounded chips into a PNG (for the Treeview's image column).
+    Persian text is shaped with HarfBuzz and the glyph outlines are filled with Pillow, so it
+    looks right on Windows and macOS without any system text-layout support.
+    """
+    SS = 4   # supersampling
+
+    def __init__(self, height=22):
+        import uharfbuzz as hb
+        from fontTools.ttLib import TTFont
+        from PIL import Image, ImageDraw, ImageChops  # noqa: F401
+        fdir = os.path.join(L.resource_dir(), "fonts")
+        path = next((os.path.join(fdir, n) for n in ("Vazirmatn-Bold.ttf", "Vazirmatn-Regular.ttf")
+                     if os.path.exists(os.path.join(fdir, n))), None)
+        if not path:
+            raise RuntimeError("font not found")
+        with open(path, "rb") as f:
+            data = f.read()
+        self.hb = hb
+        self.face = hb.Face(data)
+        self.font = hb.Font(self.face)
+        self.tt = TTFont(path)
+        self.gs = self.tt.getGlyphSet()
+        self.upem = self.tt["head"].unitsPerEm
+        self.names = self.tt.getGlyphOrder()
+        self.h = height
+        self.cache = {}
+
+    def _text(self, text, px, rgb):
+        """RGBA image of `text`, glyph em-size `px` (final pixels)."""
+        from PIL import Image, ImageDraw, ImageChops
+        from fontTools.pens.basePen import BasePen
+        SS = self.SS
+        # simple bidi: Latin/digit runs inside Persian text keep their own order; runs are laid out right-to-left
+        runs = [m.group(0) for m in re.finditer(r"[A-Za-z0-9][A-Za-z0-9.,%+\-_/&()]*(?:\s+[A-Za-z0-9][A-Za-z0-9.,%+\-_/&()]*)*|[^A-Za-z0-9]+", text)]
+        if any("\u0600" <= ch <= "\u06FF" for ch in text):
+            runs = runs[::-1]
+        glyphs = []
+        for run in runs:
+            buf = self.hb.Buffer()
+            buf.add_str(run)
+            buf.guess_segment_properties()
+            if re.match(r"[A-Za-z0-9]", run):
+                buf.direction = "ltr"
+            self.hb.shape(self.font, buf, {})
+            glyphs += list(zip(buf.glyph_infos, buf.glyph_positions))
+        sc = px * SS / self.upem
+        contours = []
+
+        class Pen(BasePen):
+            def __init__(pen, gs, dx):
+                super().__init__(gs)
+                pen.dx = dx
+                pen.cur = []
+
+            def _pt(pen, p):
+                return ((p[0] + pen.dx) * sc, p[1] * sc)
+
+            def _moveTo(pen, p):
+                pen.cur = [pen._pt(p)]
+
+            def _lineTo(pen, p):
+                pen.cur.append(pen._pt(p))
+
+            def _curveToOne(pen, p1, p2, p3):
+                p0 = pen._getCurrentPoint()
+                for i in range(1, 9):
+                    t = i / 8.0
+                    mt = 1 - t
+                    x = mt ** 3 * p0[0] + 3 * mt * mt * t * p1[0] + 3 * mt * t * t * p2[0] + t ** 3 * p3[0]
+                    y = mt ** 3 * p0[1] + 3 * mt * mt * t * p1[1] + 3 * mt * t * t * p2[1] + t ** 3 * p3[1]
+                    pen.cur.append(pen._pt((x, y)))
+
+            def _qCurveToOne(pen, p1, p2):
+                p0 = pen._getCurrentPoint()
+                for i in range(1, 7):
+                    t = i / 6.0
+                    mt = 1 - t
+                    x = mt * mt * p0[0] + 2 * mt * t * p1[0] + t * t * p2[0]
+                    y = mt * mt * p0[1] + 2 * mt * t * p1[1] + t * t * p2[1]
+                    pen.cur.append(pen._pt((x, y)))
+
+            def _closePath(pen):
+                if len(pen.cur) > 2:
+                    contours.append(pen.cur)
+                pen.cur = []
+
+            _endPath = _closePath
+
+        x = 0
+        for info, pos in glyphs:
+            name = self.names[info.codepoint]
+            pen = Pen(self.gs, x + pos.x_offset)
+            if pos.y_offset:
+                pen.dx = x + pos.x_offset
+            self.gs[name].draw(pen)
+            x += pos.x_advance
+        width = max(1, int(x * sc) + SS)
+        asc, desc = 1.05 * px * SS, 0.45 * px * SS
+        H = int(asc + desc) + SS
+        mask = Image.new("1", (width, H), 0)
+        for c in contours:
+            tmp = Image.new("1", (width, H), 0)
+            ImageDraw.Draw(tmp).polygon([(px_, asc - py_) for px_, py_ in c], fill=1)
+            mask = ImageChops.logical_xor(mask, tmp)
+        alpha = mask.convert("L").resize((max(1, width // SS), max(1, H // SS)), Image.LANCZOS)
+        img = Image.new("RGBA", alpha.size, rgb + (0,))
+        img.putalpha(alpha)
+        return img
+
+    def chip(self, name, color):
+        from PIL import Image, ImageDraw
+        key = (name, color)
+        if key in self.cache:
+            return self.cache[key]
+        rgb = _hex_rgb(color)
+        lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+        fg = (255, 255, 255) if lum < 165 else (62, 62, 62)
+        txt = self._text(name, int(self.h * 0.62), fg)
+        padx = int(self.h * 0.45)
+        w, h = txt.width + 2 * padx, self.h
+        SS = self.SS
+        big = Image.new("RGBA", (w * SS, h * SS), (0, 0, 0, 0))
+        ImageDraw.Draw(big).rounded_rectangle((0, 0, w * SS - 1, h * SS - 1), radius=h * SS // 2, fill=rgb + (255,))
+        img = big.resize((w, h), Image.LANCZOS)
+        img.alpha_composite(txt, (padx, max(0, (h - txt.height) // 2 + 1)))
+        self.cache[key] = img
+        return img
+
+    def strip(self, tags, max_w=None, gap=4):
+        """one PNG (bytes) with chips right-to-left; None if no tags"""
+        from PIL import Image
+        import io
+        if not tags:
+            return None
+        chips = [self.chip(t["name"], tag_color(t)) for t in tags]
+        w = sum(c.width for c in chips) + gap * (len(chips) - 1)
+        out = Image.new("RGBA", (max(1, w), self.h), (0, 0, 0, 0))
+        x = w
+        for c in chips:                       # first tag on the right
+            x -= c.width
+            out.alpha_composite(c, (x, 0))
+            x -= gap
+        b = io.BytesIO()
+        out.save(b, "PNG")
+        return b.getvalue()
+
+
 # =========================================================================== GUI
 class App(tk.Tk):
     def __init__(self):
@@ -653,6 +862,7 @@ class App(tk.Tk):
             self.local["migrated"] = True
             save_local(self.local)
         n = db.seed_from_labels()
+        db.seed_auto_tags()
         if n:
             messagebox.showinfo(APP_TITLE, "%d عطر از لیست برنامه‌ی لیبل اضافه شد.\n"
                                            "موجودی‌ها صفر است؛ از «ورود اکسل موجودی» یا ویرایش هر عطر وارد کنید." % n)
@@ -773,7 +983,18 @@ class App(tk.Tk):
                  "suggest": "پیشنهاد سفارش اویل (g)"}
         widths = {"code": 70, "name": 250, "supplier": 120, "tags": 150, "oil": 90, "edged": 100,
                   "potential": 130, "price": 150, "suggest": 150}
-        self.tv = ttk.Treeview(ci, columns=cols, show="headings", selectmode="extended")
+        try:
+            self.chips = ChipRenderer(height=20)
+        except Exception:
+            self.chips = None
+        self.chip_imgs = {}
+        if self.chips:
+            cols = tuple(c for c in cols if c != "tags")
+        self.tv = ttk.Treeview(ci, columns=cols, show=("tree headings" if self.chips else "headings"),
+                               selectmode="extended")
+        if self.chips:
+            self.tv.heading("#0", text="تگ‌ها", command=lambda: self.sort_by("tags"))
+            self.tv.column("#0", width=260, minwidth=120, stretch=True, anchor="e")
         for c in cols:
             self.tv.heading(c, text=heads[c], command=lambda c=c: self.sort_by(c))
             self.tv.column(c, width=widths[c], anchor="e" if c in ("name", "supplier", "tags") else "center",
@@ -802,6 +1023,7 @@ class App(tk.Tk):
             messagebox.showerror(APP_TITLE, "خواندن داده ممکن نشد:\n%s" % e)
             return
         self._last_refresh = datetime.datetime.now()
+        self.chip_imgs = {}
         sups = ["همه", "بدون ساپلایر"] + [r["name"] for r in self.db.q("SELECT name FROM suppliers ORDER BY name")]
         self.f_sup_cb.configure(values=sups)
         tags = ["همه", "بدون تگ"] + [r["name"] for r in self.db.q("SELECT name FROM tags ORDER BY name")]
@@ -870,6 +1092,21 @@ class App(tk.Tk):
         out.sort(key=key, reverse=self.sort_rev)
         return out
 
+    def chip_image(self, tags):
+        key = tuple((t["name"], tag_color(t)) for t in tags)
+        if not key:
+            return None
+        img = self.chip_imgs.get(key)
+        if img is None:
+            try:
+                import base64
+                data = self.chips.strip(tags)
+                img = tk.PhotoImage(master=self, data=base64.b64encode(data).decode("ascii"))
+            except Exception:
+                img = ""
+            self.chip_imgs[key] = img
+        return img or None
+
     def sort_by(self, c):
         self.sort_rev = (not self.sort_rev) if self.sort_col == c else c in ("suggest", "potential", "oil", "edged")
         self.sort_col = c
@@ -890,10 +1127,16 @@ class App(tk.Tk):
                 if len(r["prices"]) > 1 and r["prices"][-2]["price"]:
                     ch = (pr["price"] - r["prices"][-2]["price"]) / r["prices"][-2]["price"] * 100
                     ptxt += "  (%s%.0f%%)" % ("▲" if ch > 0 else ("▼" if ch < 0 else ""), abs(ch))
-            self.tv.insert("", "end", iid=r["code"], tags=(tag,), values=(
-                fmt_g(r["suggest"]) if r["suggest"] else "—", ptxt, fmt_g(p), fmt_g(e), fmt_g(o),
-                "، ".join(x["name"] for x in r["tags"]), r["supplier"],
-                ("%s %s" % (r["brand"] or "", r["name"] or "")).strip(), r["code"]))
+            vals = [fmt_g(r["suggest"]) if r["suggest"] else "—", ptxt, fmt_g(p), fmt_g(e), fmt_g(o),
+                    "، ".join(x["name"] for x in r["tags"]), r["supplier"],
+                    ("%s %s" % (r["brand"] or "", r["name"] or "")).strip(), r["code"]]
+            kw = {}
+            if self.chips:
+                del vals[5]
+                img = self.chip_image(r["tags"])
+                if img is not None:
+                    kw["image"] = img
+            self.tv.insert("", "end", iid=r["code"], tags=(tag,), values=vals, **kw)
         for s in sel:
             if self.tv.exists(s):
                 self.tv.selection_add(s)
@@ -1132,7 +1375,7 @@ def write_stock_template(db, path, rows):
     for r in sorted(rows, key=lambda r: code_key(r["code"])):
         ws.append([int(r["code"]) if str(r["code"]).isdigit() else r["code"], r["name"] or "", r["brand"] or "",
                    r["supplier"], None, round(r["oil"] or 0, 1), round(r["edged"] or 0, 1),
-                   "، ".join(t["name"] for t in r["tags"]), r["notes"] or "", r["density"], r["alcohol_ratio"],
+                   "، ".join(t["name"] for t in r["tags"] if not is_auto(t)), r["notes"] or "", r["density"], r["alcohol_ratio"],
                    r["body80"], r["body150"], r["target"]])
     _xl_style(ws, 1, len(STOCK_HEAD), [9, 28, 16, 16, 14, 16, 18, 20, 30, 14, 14, 12, 12, 14])
     wi = wb.create_sheet("راهنما")
@@ -1391,13 +1634,25 @@ class PerfumeDialog(Dialog):
         tf = ttk.Frame(t1)
         self.tag_vars = {}
         have = {r["tag_id"] for r in self.db.q("SELECT tag_id FROM perfume_tags WHERE code=?", (code,))} if code else set()
-        for i, t in enumerate(self.db.q("SELECT * FROM tags ORDER BY name")):
+        st = ttk.Style(self)
+        manual = [t for t in self.db.q("SELECT * FROM tags ORDER BY name") if not is_auto(t)]
+        for i, t in enumerate(manual):
             v = tk.BooleanVar(value=t["id"] in have)
             self.tag_vars[t["id"]] = v
-            ttk.Checkbutton(tf, text="%s (×%s)" % (t["name"], fmt_g(t["multiplier"] or 1)), variable=v).grid(
-                row=i // 3, column=2 - i % 3, sticky="e", padx=6)
-        row("تگ‌ها:", tf)
-        self.notes = tk.Text(t1, height=4, width=40, font=app.F["base"], wrap="word", relief="solid", bd=1,
+            sname = "T%s.TCheckbutton" % t["id"]
+            st.configure(sname, foreground=tag_color(t))
+            ttk.Checkbutton(tf, text="%s (×%s)" % (t["name"], fmt_g(t["multiplier"] or 1)), variable=v,
+                            style=sname).grid(row=i // 3, column=2 - i % 3, sticky="e", padx=6)
+        row("تگ‌های دستی:", tf)
+        cur_auto = [t for t in ({r["code"]: r for r in app.rows}.get(code) or {}).get("tags", []) if is_auto(t)]
+        af = ttk.Frame(t1)
+        if cur_auto:
+            for t in cur_auto:
+                tk.Label(af, text=" %s " % t["name"], bg=tag_color(t), fg="white", font=app.F["small"]).pack(side="right", padx=2)
+        else:
+            ttk.Label(af, text="—", style="Muted.TLabel").pack(side="right")
+        row("تگ‌های خودکار:", af, "خودکار طبق قانون هر تگ (از پنجره‌ی «تگ‌ها» تنظیم می‌شود)")
+        self.notes = tk.Text(t1, height=2, width=40, font=app.F["base"], wrap="word", relief="solid", bd=1,
                              highlightthickness=0)
         self.notes.tag_configure("r", justify="right")
         self.notes.insert("1.0", g("notes") or "", "r")
@@ -1774,17 +2029,128 @@ class SuppliersWindow(ListEditor):
 
 class TagsWindow(ListEditor):
     TABLE, TITLE = "tags", "تگ‌ها"
-    FIELDS = (("name", "اسم تگ:"), ("multiplier", "ضریب سفارش:"), ("color", "رنگ (مثلاً #2E7D46):"), ("notes", "توضیح:"))
-    LIST_COLS = (("n", "تعداد عطر", 80), ("mult", "ضریب", 70), ("name", "تگ", 180))
+    FIELDS = (("name", "اسم تگ:"), ("multiplier", "ضریب سفارش:"), ("notes", "توضیح:"))
+    LIST_COLS = (("n", "تعداد عطر", 70), ("rule", "قانون", 210), ("mult", "ضریب", 55), ("name", "تگ", 150))
 
     def rows(self):
-        return self.db.q("SELECT t.*, (SELECT COUNT(*) FROM perfume_tags x WHERE x.tag_id=t.id) n FROM tags t ORDER BY name")
+        counts = {}
+        for r in self.app.rows:
+            for t in r["tags"]:
+                counts[t["id"]] = counts.get(t["id"], 0) + 1
+        out = []
+        for t in self.db.q("SELECT * FROM tags ORDER BY name"):
+            d = dict(t)
+            d["n"] = counts.get(t["id"], 0)
+            out.append(d)
+        return out
 
     def list_values(self, r):
-        return (r["n"], fmt_g(r["multiplier"] or 1), r["name"])
+        return (r["n"], rule_text(r), fmt_g(r["multiplier"] or 1), r["name"])
+
+    def reload(self):
+        self.tv.delete(*self.tv.get_children())
+        for r in self.rows():
+            tg = "c%s" % r["id"]
+            self.tv.tag_configure(tg, foreground=tag_color(r))
+            self.tv.insert("", "end", iid=str(r["id"]), values=self.list_values(r), tags=(tg,))
+
+    def extra(self, parent):
+        # colour
+        cf = ttk.Frame(self.form)
+        cf.grid(row=len(self.FIELDS), column=0, sticky="ew", pady=4)
+        ttk.Label(self.form, text="رنگ:").grid(row=len(self.FIELDS), column=1, sticky="e", padx=(8, 0))
+        self.vars["color"] = tk.StringVar(value=P["copper"])
+        self.swatch = tk.Label(cf, width=4, bg=P["copper"], relief="solid", bd=1)
+        self.swatch.pack(side="right")
+        ttk.Button(cf, text="انتخاب رنگ…", command=self.pick_color).pack(side="right", padx=6)
+        for i, c in enumerate(("#B3261E", "#E07B00", "#C9A227", "#2E7D46", "#1F6FB2", "#7B3FA0", "#B87333", "#54371C")):
+            b = tk.Label(cf, bg=c, width=2, cursor="hand2", relief="flat")
+            b.pack(side="left", padx=1)
+            b.bind("<Button-1>", lambda e, c=c: self.set_color(c))
+        self.vars["color"].trace_add("write", lambda *a: self._sw())
+
+        # automatic rule
+        f = ttk.LabelFrame(parent, text=" تگ خودکار ", padding=10)
+        f.pack(fill="x", padx=12, pady=(0, 8))
+        self.vars["rule_field"] = tk.StringVar(value=MANUAL_RULE)
+        self.vars["rule_op"] = tk.StringVar(value=RULE_OP_NAME[">"])
+        self.vars["rule_value"] = tk.StringVar()
+        r1 = ttk.Frame(f)
+        r1.pack(fill="x")
+        ttk.Label(r1, text="اگر").pack(side="right")
+        self.cb_field = ttk.Combobox(r1, textvariable=self.vars["rule_field"], state="readonly", width=17, justify="right",
+                                     values=[MANUAL_RULE] + [n for _, n in RULE_FIELDS])
+        self.cb_field.pack(side="right", padx=4)
+        self.cb_op = ttk.Combobox(r1, textvariable=self.vars["rule_op"], state="readonly", width=8, justify="right",
+                                  values=[n for _, n in RULE_OPS])
+        self.cb_op.pack(side="right", padx=4)
+        self.e_val = ttk.Entry(r1, textvariable=self.vars["rule_value"], width=10, justify="center")
+        self.e_val.pack(side="right", padx=4)
+        self.unit = ttk.Label(r1, text="گرم")
+        self.unit.pack(side="right")
+        self.vars["rule_field"].trace_add("write", lambda *a: self._rule_state())
+        ttk.Label(f, text="با انتخاب قانون، عطرها خودکار وارد این تگ می‌شوند یا از آن بیرون می‌آیند\n"
+                         "(مثلاً «کل اگر ادج شود کمتر از 150» یا «آخرین قیمت خرید بیشتر از 5,000»).\n"
+                         "«دستی» یعنی خودتان تگ را به عطرها می‌دهید.",
+                  style="Muted.TLabel", justify="right").pack(anchor="e", pady=(6, 0))
+
+        g = ttk.Frame(parent, padding=(12, 0, 12, 12))
+        g.pack(fill="x")
+        ttk.Label(g, text="ضریب سفارش: پیشنهاد سفارش عطرهای این تگ در این عدد ضرب می‌شود\n"
+                          "(مثلاً پرفروش 1.5 = پنجاه درصد بیشتر، متریال گران 0.7 = کمتر).\n"
+                          "اگر عطری چند تگ داشته باشد، بزرگ‌ترین ضریب حساب می‌شود.",
+                  style="Muted.TLabel", justify="right").pack(anchor="e")
+        ttk.Separator(g).pack(fill="x", pady=8)
+        b = ttk.Frame(g)
+        b.pack(anchor="e")
+        self.btn_add = ttk.Button(b, text="افزودن به عطرهای انتخاب‌شده", command=lambda: self.assign(True))
+        self.btn_add.pack(side="right")
+        self.btn_rm = ttk.Button(b, text="برداشتن از آن‌ها", command=lambda: self.assign(False))
+        self.btn_rm.pack(side="right", padx=6)
+        self._rule_state()
+
+    def pick_color(self):
+        from tkinter import colorchooser
+        c = colorchooser.askcolor(color=self.vars["color"].get() or P["copper"], parent=self, title="رنگ تگ")
+        if c and c[1]:
+            self.set_color(c[1])
+
+    def set_color(self, c):
+        self.vars["color"].set(c.upper())
+
+    def _sw(self):
+        try:
+            self.swatch.configure(bg=tag_color({"color": self.vars["color"].get()}))
+        except tk.TclError:
+            pass
+
+    def _rule_state(self):
+        manual = self.vars["rule_field"].get() in ("", MANUAL_RULE)
+        st = "disabled" if manual else "normal"
+        self.cb_op.configure(state="disabled" if manual else "readonly")
+        self.e_val.configure(state=st)
+        price = RULE_FIELD_CODE.get(self.vars["rule_field"].get()) == "price"
+        self.unit.configure(text=self.db.settings.get("price_unit", "") if price else "گرم")
+        for w in (self.btn_add, self.btn_rm):
+            w.configure(state="normal" if manual else "disabled")
 
     def defaults(self):
         self.vars["multiplier"].set("1")
+        self.vars["color"].set(P["copper"])
+        self.vars["rule_field"].set(MANUAL_RULE)
+        self.vars["rule_op"].set(RULE_OP_NAME[">"])
+        self.vars["rule_value"].set("")
+
+    def load(self):
+        super().load()
+        r = self.db.one("SELECT * FROM tags WHERE id=?", (self.cur,)) if self.cur else None
+        if not r:
+            return
+        self.vars["color"].set(tag_color(r))
+        self.vars["rule_field"].set(RULE_FIELD_NAME.get(r["rule_field"], MANUAL_RULE) if is_auto(r) else MANUAL_RULE)
+        self.vars["rule_op"].set(RULE_OP_NAME.get(r["rule_op"] or ">", RULE_OP_NAME[">"]))
+        v = r["rule_value"]
+        self.vars["rule_value"].set("" if v is None else (fmt_g(v).replace(",", "")))
 
     def clean(self, d):
         m = num(d.get("multiplier"), 1)
@@ -1792,6 +2158,16 @@ class TagsWindow(ListEditor):
             messagebox.showwarning(self.TITLE, "ضریب را درست وارد کنید (مثلاً 1.5).", parent=self)
             return None
         d["multiplier"] = m
+        d["color"] = tag_color({"color": d.get("color")})
+        field = RULE_FIELD_CODE.get(d.get("rule_field"))
+        if field:
+            v = num(d.get("rule_value"))
+            if v is None:
+                messagebox.showwarning(self.TITLE, "برای تگ خودکار، عدد قانون را وارد کنید.", parent=self)
+                return None
+            d["rule_field"], d["rule_op"], d["rule_value"] = field, RULE_OP_CODE.get(d.get("rule_op"), ">"), v
+        else:
+            d["rule_field"], d["rule_op"], d["rule_value"] = None, None, None
         return d
 
     def delete(self):
@@ -1799,22 +2175,13 @@ class TagsWindow(ListEditor):
             with self.db.tx() as con:
                 con.execute("DELETE FROM perfume_tags WHERE tag_id=?", (self.cur,))
                 con.execute("DELETE FROM tags WHERE id=?", (self.cur,))
-            self.reload()
             self.app.refresh()
+            self.reload()
             self.new()
 
-    def extra(self, parent):
-        f = ttk.Frame(parent, padding=(12, 0, 12, 12))
-        f.pack(fill="x")
-        ttk.Label(f, text="ضریب سفارش: پیشنهاد سفارش عطرهای این تگ در این عدد ضرب می‌شود\n"
-                          "(مثلاً پرفروش 1.5 = پنجاه درصد بیشتر، متریال گران 0.7 = کمتر).\n"
-                          "اگر عطری چند تگ داشته باشد، بزرگ‌ترین ضریب حساب می‌شود.",
-                  style="Muted.TLabel", justify="right").pack(anchor="e")
-        ttk.Separator(f).pack(fill="x", pady=8)
-        b = ttk.Frame(f)
-        b.pack(anchor="e")
-        ttk.Button(b, text="افزودن به عطرهای انتخاب‌شده", command=lambda: self.assign(True)).pack(side="right")
-        ttk.Button(b, text="برداشتن از آن‌ها", command=lambda: self.assign(False)).pack(side="right", padx=6)
+    def save(self):
+        super().save()
+        self.reload()          # counts of automatic tags need the refreshed rows
 
     def assign(self, add):
         if not self.cur:
@@ -1828,8 +2195,8 @@ class TagsWindow(ListEditor):
                     con.execute("INSERT OR IGNORE INTO perfume_tags(code, tag_id) VALUES(?,?)", (c, self.cur))
                 else:
                     con.execute("DELETE FROM perfume_tags WHERE code=? AND tag_id=?", (c, self.cur))
-        self.reload()
         self.app.refresh()
+        self.reload()
 
 
 # --------------------------------------------------------------------------- history
@@ -2120,6 +2487,13 @@ class StockImportWindow(tk.Toplevel):
         for p in self.db.q("SELECT code, price FROM prices ORDER BY date, id"):
             last_price[p["code"]] = p["price"]
         sups = {r["id"]: r["name"] for r in self.db.q("SELECT id, name FROM suppliers")}
+        alltags = {t["id"]: t for t in self.db.q("SELECT * FROM tags")}
+        auto_names = {t["name"] for t in alltags.values() if is_auto(t)}
+        manual_of = {}
+        for x in self.db.q("SELECT code, tag_id FROM perfume_tags"):
+            t = alltags.get(x["tag_id"])
+            if t and not is_auto(t):
+                manual_of.setdefault(x["code"], []).append(t["name"])
         items, warn, seen = [], [], set()
         for i, r in enumerate(rows[hi + 1:], start=hi + 2):
             get = lambda k: (r[C[k]] if C[k] is not None and C[k] < len(r) else None)
@@ -2147,7 +2521,13 @@ class StockImportWindow(tk.Toplevel):
             if it["sup"] and (not p or sups.get(p["supplier_id"]) != it["sup"]):
                 it["other"].append("ساپلایر: " + it["sup"])
             if it["tags"]:
-                it["other"].append("تگ: " + it["tags"])
+                names = [x.strip() for x in re.split(r"[،,;|]", it["tags"]) if x.strip() and x.strip() not in auto_names]
+                have = sorted(manual_of.get(code, []))
+                it["tags"] = "، ".join(names) if names else None
+                if names and sorted(names) != have:
+                    it["other"].append("تگ: " + it["tags"])
+                elif names:
+                    it["tags"] = None
             if it["notes"] and (not p or (p["notes"] or "") != it["notes"]):
                 it["other"].append("توضیحات")
             it["params"] = {}
