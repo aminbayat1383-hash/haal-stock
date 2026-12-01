@@ -25,7 +25,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "2.1"
+VERSION = "2.2"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -239,6 +239,7 @@ CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, ts TEXT, supplier_id TEXT
 CREATE TABLE IF NOT EXISTS order_lines(id TEXT PRIMARY KEY, order_id TEXT, item TEXT, qty REAL, price REAL,
     received REAL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ix_matmove_batch ON mat_moves(batch);
+CREATE TABLE IF NOT EXISTS draft_lines(item TEXT PRIMARY KEY, qty REAL DEFAULT 0, supplier_id TEXT, note TEXT, added TEXT);
 CREATE TABLE IF NOT EXISTS skipped_rows(id INTEGER PRIMARY KEY AUTOINCREMENT, batch TEXT, file TEXT, line INTEGER,
     code TEXT, volume TEXT, qty REAL, reason TEXT, name TEXT);
 CREATE INDEX IF NOT EXISTS ix_mov_batch ON movements(batch);
@@ -302,7 +303,7 @@ def new_id():
 
 
 TABLES = ("settings", "suppliers", "tags", "perfumes", "perfume_tags", "prices", "batches", "movements",
-          "materials", "mat_moves", "orders", "order_lines", "skipped_rows")
+          "materials", "mat_moves", "orders", "order_lines", "skipped_rows", "draft_lines")
 
 
 def journal_files(folder):
@@ -1344,10 +1345,13 @@ class App(tk.Tk):
         act.pack(fill="x")
         ttk.Button(act, text="⬇  ثبت فروش روزانه", style="Accent.TButton", command=self.import_sales).pack(side="right")
         ttk.Button(act, text="فروش دستی", command=lambda: ManualSaleWindow(self)).pack(side="right", padx=(8, 0))
-        ttk.Button(act, text="ورود کالا (اویل و مواد)", command=lambda: ReceiveWindow(self)).pack(side="right", padx=8)
-        ttk.Button(act, text="پیشنهاد ادج", command=lambda: EdgePlanWindow(self)).pack(side="right")
-        ttk.Button(act, text="سفارش‌های خرید", command=lambda: OrdersWindow(self)).pack(side="right", padx=8)
-        ttk.Button(act, text="انبارگردانی", command=lambda: CountWindow(self)).pack(side="right")
+        ttk.Button(act, text="ورود کالا", command=lambda: ReceiveWindow(self)).pack(side="right", padx=8)
+        ttk.Button(act, text="ثبت ادج", command=lambda: EdgeEntryWindow(self)).pack(side="right")
+        ttk.Button(act, text="سفارش به ساپلایر", command=lambda: OrderPlanner(self)).pack(side="right", padx=8)
+        self.menu_button(act, "بیشتر", [
+            ("پیشنهاد ادج", lambda: EdgePlanWindow(self)),
+            ("سفارش‌های در راه (دریافت)", lambda: OrdersWindow(self)),
+            ("انبارگردانی", lambda: CountWindow(self))]).pack(side="right")
         ttk.Separator(act, orient="vertical").pack(side="right", fill="y", padx=12)
         self.menu_button(act, "عطر انتخاب‌شده", [
             ("ادج کردن", self.do_edge), ("ثبت خرید اویل", self.do_purchase), ("اصلاح موجودی", self.do_adjust),
@@ -2143,6 +2147,10 @@ class PerfumeDialog(Dialog):
         nb = ttk.Notebook(self.body)
         nb.grid(row=0, column=0, columnspan=2, sticky="nsew")
         self.body.rowconfigure(0, weight=1)
+        self.nb = nb
+        # --- tab 0: stock & actions (existing perfumes)
+        if code:
+            self.build_summary(nb)
         # --- tab 1: details
         t1 = ttk.Frame(nb, padding=12)
         nb.add(t1, text="مشخصات")
@@ -2260,6 +2268,140 @@ class PerfumeDialog(Dialog):
         self.load_prices()
         self.buttons("ذخیره", self.ok)
         self.place()
+
+    # ------------------------------------------------------------ stock & actions tab
+    def row_now(self):
+        return {r["code"]: r for r in self.app.rows}.get(self.code)
+
+    def build_summary(self, nb):
+        t0 = ttk.Frame(nb, padding=12)
+        nb.add(t0, text="موجودی و کارها")
+        F = self.app.F
+        cards = ttk.Frame(t0)
+        cards.pack(fill="x")
+        self.sv = {}
+        for i, (k, lbl) in enumerate((("oil", "اویل"), ("edged", "ادج‌شده"), ("potential", "کل اگر ادج شود"),
+                                      ("on_order", "در راه"), ("daily", "مصرف روزانه"), ("days", "روز تا اتمام"),
+                                      ("sold", "فروش دوره‌ی اخیر"), ("suggest", "پیشنهاد سفارش"))):
+            c = tk.Frame(cards, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+            c.grid(row=i // 4, column=3 - i % 4, sticky="nsew", padx=3, pady=3)
+            cards.columnconfigure(3 - i % 4, weight=1)
+            tk.Label(c, text=lbl, bg=P["white"], fg=P["muted"], font=F["small"]).pack(anchor="e", padx=10, pady=(6, 0))
+            v = tk.Label(c, text="", bg=P["white"], fg=P["copper"], font=F["head"])
+            v.pack(anchor="e", padx=10, pady=(0, 6))
+            self.sv[k] = v
+        self.tags_lbl = ttk.Label(t0, text="", style="Muted.TLabel")
+        self.tags_lbl.pack(anchor="e", pady=(4, 0))
+        box = ttk.LabelFrame(t0, text=" تغییر دستی موجودی ", padding=10)
+        box.pack(fill="x", pady=(10, 0))
+        self.e_oil_now, self.e_ed_now, self.e_reason = tk.StringVar(), tk.StringVar(), tk.StringVar(value="اصلاح دستی")
+        ttk.Label(box, text="اویل (گرم):").grid(row=0, column=5, sticky="e")
+        ttk.Entry(box, textvariable=self.e_oil_now, width=10, justify="center").grid(row=0, column=4, padx=(4, 14))
+        ttk.Label(box, text="ادج‌شده (گرم):").grid(row=0, column=3, sticky="e")
+        ttk.Entry(box, textvariable=self.e_ed_now, width=10, justify="center").grid(row=0, column=2, padx=(4, 14))
+        ttk.Label(box, text="دلیل:").grid(row=0, column=1, sticky="e")
+        ttk.Entry(box, textvariable=self.e_reason, width=18, justify="right").grid(row=0, column=0, padx=4)
+        ttk.Button(box, text="ثبت موجودی جدید", style="Accent.TButton", command=self.save_stock).grid(
+            row=1, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        ttk.Label(box, text="عدد واقعی را بنویسید؛ اختلاف در تاریخچه ثبت می‌شود و قابل لغو است.",
+                  style="Muted.TLabel").grid(row=1, column=1, columnspan=5, sticky="e", pady=(8, 0))
+        act = ttk.LabelFrame(t0, text=" کارها برای همین عطر ", padding=10)
+        act.pack(fill="x", pady=(10, 0))
+        btns = (("ادج کردن…", self.do_edge), ("ورود کالا (خرید اویل)…", self.do_receive), ("فروش دستی…", self.do_sale),
+                ("افزودن به سبد سفارش", self.do_basket), ("گزارش فروش…", lambda: SalesReportWindow(self.app)),
+                ("گردش موجودی", lambda: self.nb.select(len(self.nb.tabs()) - 1)),
+                ("قیمت‌ها", lambda: self.nb.select(len(self.nb.tabs()) - 2)),
+                ("فعال / غیرفعال", self.do_toggle))
+        for i, (txt, cmd) in enumerate(btns):
+            ttk.Button(act, text=txt, command=cmd).grid(row=i // 4, column=3 - i % 4, sticky="ew", padx=3, pady=3)
+            act.columnconfigure(3 - i % 4, weight=1)
+        self._shown_stock = None
+        self.bind("<FocusIn>", lambda e: self.update_summary())
+        self.update_summary()
+
+    def update_summary(self):
+        if not hasattr(self, "sv"):
+            return
+        r = self.row_now()
+        if not r:
+            return
+        u = lambda v: ("%s گرم" % fmt_g(v)) if v else "—"
+        self.sv["oil"].configure(text=u(r["oil"] or 0) if r["oil"] else "0", fg=P["err"] if (r["oil"] or 0) < 0 else P["copper"])
+        self.sv["edged"].configure(text=u(r["edged"] or 0) if r["edged"] else "0", fg=P["err"] if (r["edged"] or 0) < 0 else P["copper"])
+        self.sv["potential"].configure(text=u(r["potential"]))
+        self.sv["on_order"].configure(text=u(r["on_order"]))
+        self.sv["daily"].configure(text=("%s گرم" % fmt_g(r["daily"])) if r["daily"] else "—")
+        self.sv["days"].configure(text=("%d روز" % r["days_left"]) if r["days_left"] is not None else "—")
+        self.sv["sold"].configure(text=("%s گرم / %s شیشه" % (fmt_g(r["sold"]), fmt_g(r["bottles"]))) if r["sold"] else "—")
+        self.sv["suggest"].configure(text=("%s گرم اویل" % fmt_g(r["suggest"])) if r["suggest"] else "—")
+        self.tags_lbl.configure(text=("تگ‌ها: " + "، ".join(t["name"] for t in r["tags"])) if r["tags"] else "",)
+        now = (r["oil"] or 0, r["edged"] or 0)
+        if now != self._shown_stock:       # only when the stock really changed, never while the user is typing
+            self._shown_stock = now
+            self.e_oil_now.set(fmt_g(now[0]).replace(",", ""))
+            self.e_ed_now.set(fmt_g(now[1]).replace(",", ""))
+        self.title("عطر — %s  %s %s%s" % (r["code"], r["brand"] or "", r["name"] or "", "" if r["active"] else "  (غیرفعال)"))
+
+    def save_stock(self):
+        r = self.row_now()
+        o, e = num(self.e_oil_now.get()), num(self.e_ed_now.get())
+        if o is None or e is None:
+            return self.err("موجودی را به گرم وارد کنید.")
+        do, de = o - (r["oil"] or 0), e - (r["edged"] or 0)
+        if abs(do) < 1e-9 and abs(de) < 1e-9:
+            return
+        with self.db.tx("اصلاح موجودی %s: اویل از %s به %s، ادج‌شده از %s به %s (%s)" % (
+                r["code"], fmt_g(r["oil"] or 0), fmt_g(o), fmt_g(r["edged"] or 0), fmt_g(e), self.e_reason.get())) as con:
+            b = self.app.new_batch(con, "adjust", 1, note=r["code"])
+            self.app.move(con, b, "adjust", r["code"], oil=do, edged=de, note=self.e_reason.get())
+        self.app.refresh()
+        self.update_summary()
+
+    def do_edge(self):
+        self.grab_release()
+        EdgeDialog(self.app, self.row_now())
+
+    def do_receive(self):
+        rw = ReceiveWindow(self.app)
+        r = self.row_now()
+        lb = "%s (اویل)" % item_label(r)
+        if lb in rw.items:
+            rw.pick_item(lb)
+
+    def do_sale(self):
+        mw = ManualSaleWindow(self.app)
+        lb = item_label(self.row_now())
+        if lb in mw.by_label:
+            mw.item.set(lb)
+            mw.qe.focus_set()
+
+    def do_basket(self):
+        r = self.row_now()
+        q = r["suggest"] or None
+        with self.db.tx("سبد سفارش: افزودن %s" % r["code"]) as con:
+            if con.execute("SELECT 1 FROM draft_lines WHERE item=?", (r["code"],)).fetchone():
+                if q:
+                    con.execute("UPDATE draft_lines SET qty=? WHERE item=?", (q, r["code"]))
+            else:
+                con.execute("INSERT INTO draft_lines(item, qty, supplier_id, note, added) VALUES(?,?,?,?,?)",
+                            (r["code"], q or 0, None, "", now_iso()))
+        if messagebox.askyesno(self.title(), "به سبد سفارش اضافه شد%s.\nسبد سفارش باز شود؟" % (
+                (" (مقدار پیشنهادی %s گرم)" % fmt_g(q)) if q else ""), parent=self):
+            OrderPlanner(self.app)
+
+    def do_toggle(self):
+        r = self.row_now()
+        to = 0 if r["active"] else 1
+        with self.db.tx("%s کردن عطر %s" % ("فعال" if to else "غیرفعال", r["code"])) as con:
+            con.execute("UPDATE perfumes SET active=? WHERE code=?", (to, r["code"]))
+        self.active.set(bool(to))
+        self.app.refresh()
+        self.update_summary()
+
+    def place(self):
+        # not modal: from here the user opens the other windows (edge, receive, sale, basket)
+        self.update_idletasks()
+        self.geometry("+%d+%d" % (self.app.winfo_rootx() + 160, self.app.winfo_rooty() + 50))
 
     def load_prices(self):
         self.ptv.delete(*self.ptv.get_children())
@@ -3490,7 +3632,7 @@ class RowFixDialog(Dialog):
         self.by_label = {item_label(x): x["code"] for x in rows}
         self.item = tk.StringVar(value=item_label(r["perfume"]) if r["perfume"] else "")
         self.cb = ttk.Combobox(self.body, textvariable=self.item, values=self.labels[:300], width=46, justify="right")
-        self.cb.bind("<KeyRelease>", self.filt)
+        Suggest(self.cb, self.item, lambda: self.labels, width=480)
         self.row("عطر (کد یا اسم را تایپ کنید):", self.cb)
         self.vol = tk.StringVar(value=vol_text(r["volume"], r["body"]))
         self.row("حجم:", ttk.Combobox(self.body, textvariable=self.vol, width=14, justify="right",
@@ -3681,13 +3823,14 @@ class ManualSaleWindow(tk.Toplevel):
         self.item = tk.StringVar()
         self.cb = ttk.Combobox(f, textvariable=self.item, values=self.labels[:300], width=40, justify="right")
         self.cb.grid(row=0, column=6, padx=4)
-        self.cb.bind("<KeyRelease>", self.filt)
+        Suggest(self.cb, self.item, lambda: self.labels, lambda lb: (self.item.set(lb), self.qe.focus_set(),
+                                                                     self.qe.select_range(0, "end")), width=480)
         ttk.Label(f, text="حجم:").grid(row=0, column=5, sticky="e")
         self.size = tk.StringVar(value="۵۰ میل")
         ttk.Combobox(f, textvariable=self.size, values=self.SIZES, width=10, justify="right").grid(row=0, column=4, padx=4)
         ttk.Label(f, text="تعداد:").grid(row=0, column=3, sticky="e")
         self.qty = tk.StringVar(value="1")
-        qe = ttk.Entry(f, textvariable=self.qty, width=5, justify="center")
+        qe = self.qe = ttk.Entry(f, textvariable=self.qty, width=5, justify="center")
         qe.grid(row=0, column=2, padx=4)
         qe.bind("<Return>", lambda e: self.add())
         self.ret = tk.BooleanVar()
@@ -4093,6 +4236,140 @@ def edge_alcohol(db, con, batch, oil, ratio, note=""):
         mat_move(con, batch, a["id"], -oil * ratio, note or "الکل برای ادج")
 
 
+class Suggest:
+    """
+    Type-ahead suggestions under an Entry/Combobox: the list opens by itself while typing,
+    Up/Down move, Enter (or click) picks, Esc closes. No mouse needed.
+    get_labels() -> list of strings; pick(label) is called with the chosen label.
+    """
+    _n = 0
+
+    def __init__(self, entry, var, get_labels, pick=None, max_items=12, width=None):
+        self.e, self.var, self.get, self.pick_cb, self.max, self.width = entry, var, get_labels, pick, max_items, width
+        self.top = self.lb = None
+        self.items = []
+        Suggest._n += 1
+        tag = "Suggest%d" % Suggest._n
+        entry.bindtags((tag,) + entry.bindtags())
+        entry.bind_class(tag, "<KeyRelease>", self.on_key)
+        entry.bind_class(tag, "<Down>", lambda e: self.move(1))
+        entry.bind_class(tag, "<Up>", lambda e: self.move(-1))
+        entry.bind_class(tag, "<Return>", self.on_enter)
+        entry.bind_class(tag, "<KP_Enter>", self.on_enter)
+        entry.bind_class(tag, "<Escape>", lambda e: self.hide() if self.top else None)
+        entry.bind_class(tag, "<FocusOut>", lambda e: entry.after(200, self._maybe_hide))
+        entry.bind_class(tag, "<Destroy>", lambda e: self.hide())
+
+    @staticmethod
+    def rank(labels, text, limit):
+        t = L.norm_search(text)
+        if not t:
+            return []
+        exact, starts, word, other = [], [], [], []
+        for lb in labels:
+            n = L.norm_search(lb)
+            if t not in n:
+                continue
+            head = n.split(" — ")[0].split(":")[-1].strip()
+            if head == t:
+                exact.append(lb)
+            elif n.startswith(t) or head.startswith(t):
+                starts.append(lb)
+            elif (" " + t) in n:
+                word.append(lb)
+            else:
+                other.append(lb)
+            if len(exact) + len(starts) + len(word) >= limit * 3:
+                break
+        return (exact + starts + word + other)[:limit]
+
+    def on_key(self, e):
+        if e.keysym in ("Up", "Down", "Return", "KP_Enter", "Escape", "Tab", "Shift_L", "Shift_R",
+                        "Control_L", "Control_R", "Alt_L", "Alt_R"):
+            return
+        self.items = self.rank(self.get(), self.var.get(), self.max)
+        if not self.items:
+            return self.hide()
+        self.show()
+
+    def show(self):
+        if not self.top:
+            self.top = tk.Toplevel(self.e)
+            self.top.overrideredirect(True)
+            try:
+                self.top.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+            fr = tk.Frame(self.top, bg=P["copper"], bd=0)
+            fr.pack(fill="both", expand=True)
+            self.lb = tk.Listbox(fr, font=getattr(self.e._root(), "F", {}).get("base"), activestyle="none", bd=0, highlightthickness=0,
+                justify="right", selectbackground=P["copper"], selectforeground="white", exportselection=False)
+            self.lb.pack(fill="both", expand=True, padx=1, pady=1)
+            self.lb.bind("<ButtonRelease-1>", lambda e: self.choose(self.lb.nearest(e.y)))
+        self.lb.delete(0, "end")
+        for it in self.items:
+            self.lb.insert("end", it)
+        self.lb.selection_clear(0, "end")
+        self.lb.selection_set(0)
+        self.lb.configure(height=min(len(self.items), self.max))
+        self.e.update_idletasks()
+        w = self.width or max(self.e.winfo_width(), 380)
+        x = self.e.winfo_rootx() + self.e.winfo_width() - w
+        y = self.e.winfo_rooty() + self.e.winfo_height()
+        self.top.geometry("%dx%d+%d+%d" % (w, self.lb.winfo_reqheight() + 2, max(0, x), y))
+        self.top.deiconify()
+        self.top.lift()
+
+    def move(self, d):
+        if not self.top:
+            if d > 0:
+                self.items = self.rank(self.get(), self.var.get(), self.max)
+                if self.items:
+                    self.show()
+            return "break"
+        cur = self.lb.curselection()
+        i = (cur[0] if cur else -1) + d
+        i = max(0, min(i, self.lb.size() - 1))
+        self.lb.selection_clear(0, "end")
+        self.lb.selection_set(i)
+        self.lb.see(i)
+        return "break"
+
+    def on_enter(self, e):
+        if self.top and self.lb.size():
+            cur = self.lb.curselection()
+            self.choose(cur[0] if cur else 0)
+            return "break"
+        return None
+
+    def choose(self, i):
+        if i is None or i < 0 or i >= len(self.items):
+            return
+        lb = self.items[i]
+        self.hide()
+        if self.pick_cb:
+            self.pick_cb(lb)
+        else:
+            self.var.set(lb)
+            self.e.icursor("end")
+
+    def _maybe_hide(self):
+        try:
+            f = self.e.focus_get()
+        except (KeyError, tk.TclError):
+            f = None
+        if f is not self.e and (not self.lb or f is not self.lb):
+            self.hide()
+
+    def hide(self):
+        if self.top:
+            try:
+                self.top.destroy()
+            except tk.TclError:
+                pass
+        self.top = self.lb = None
+
+
 class TreeEditMixin:
     """double-click a numeric cell of a Treeview to edit it in place"""
 
@@ -4339,8 +4616,8 @@ class ReceiveWindow(tk.Toplevel):
         self.item = tk.StringVar()
         self.cb = ttk.Combobox(f, textvariable=self.item, width=42, justify="right", values=self.labels[:400])
         self.cb.grid(row=0, column=4, padx=4)
-        self.cb.bind("<KeyRelease>", self.filter_items)
         self.cb.bind("<<ComboboxSelected>>", lambda e: self.on_item())
+        Suggest(self.cb, self.item, lambda: self.labels, self.pick_item, width=520)
         ttk.Label(f, text="مقدار:").grid(row=0, column=3, sticky="e")
         self.qty = tk.StringVar()
         self.qty_e = ttk.Entry(f, textvariable=self.qty, width=9, justify="center")
@@ -4394,13 +4671,10 @@ class ReceiveWindow(tk.Toplevel):
                 mats.append(lb)
         self.labels = mats + labels
 
-    def filter_items(self, e):
-        if e.keysym in ("Up", "Down", "Return", "Escape"):
-            return
-        t = L.norm_search(self.item.get())
-        vals = [x for x in self.labels if t in L.norm_search(x)] if t else self.labels
-        self.cb.configure(values=vals[:300])
+    def pick_item(self, lb):
+        self.item.set(lb)
         self.on_item()
+        self.qty_e.focus_set()
 
     def on_item(self):
         it = self.items.get(self.item.get())
@@ -4554,11 +4828,12 @@ class OrdersWindow(tk.Toplevel):
         m.pack(fill="both", expand=True)
         bar = ttk.Frame(m, style="App.TFrame")
         bar.pack(fill="x")
-        ttk.Button(bar, text="+ ساخت سفارش از پیشنهادها", style="Accent.TButton", command=self.create).pack(side="right")
+        ttk.Button(bar, text="+ سفارش جدید (سبد سفارش)", style="Accent.TButton",
+                   command=lambda: (self.destroy(), OrderPlanner(app))).pack(side="right")
         self.show_all = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="نمایش سفارش‌های بسته", variable=self.show_all, command=self.load).pack(side="left")
-        ttk.Label(m, text="«ساخت سفارش» از عطرهای فعلی جدول اصلی (با فیلترهایش) که پیشنهاد سفارش دارند، برای هر ساپلایر "
-                          "یک سفارش می‌سازد. مقدارهای در راه دیگر دوباره پیشنهاد نمی‌شوند.",
+        ttk.Label(m, text="سفارش‌هایی که ثبت شده‌اند و هنوز نرسیده‌اند. وقتی جنس رسید «دریافت شد» را بزنید. "
+                          "مقدارهای در راه دوباره پیشنهاد نمی‌شوند.",
                   style="App.TLabel", foreground=P["muted"]).pack(anchor="e", pady=(6, 0))
         self.otv = _card_tree(m, (("status", "وضعیت", 90), ("total", "مبلغ تقریبی", 120), ("grams", "مقدار", 110),
                                   ("n", "ردیف", 60), ("sup", "ساپلایر", 160), ("ts", "تاریخ", 130)), None, height=7,
@@ -4736,6 +5011,696 @@ class OrdersWindow(tk.Toplevel):
         rw.fill()
         ttk.Label(rw, text="مقدارها را با چیزی که واقعاً رسیده چک کنید (حذف ردیف یا ردیف جدید)، بعد «ثبت».",
                   foreground=P["copper"]).pack(anchor="e", padx=14)
+        self.destroy()
+
+
+# --------------------------------------------------------------------------- quick edge entry
+class EdgeEntryWindow(tk.Toplevel):
+    """type a perfume code and the grams of oil that were edged; repeat; save all at once"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app, self.db = app, app.db
+        self.title("ثبت ادج")
+        self.configure(bg=P["app"])
+        self.transient(app)
+        self.lines = []
+        self.perf = {r["code"]: r for r in app.rows}
+        m = ttk.Frame(self, padding=14, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        top = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        top.pack(fill="x")
+        f = ttk.Frame(top, padding=10)
+        f.pack(fill="x")
+        ttk.Label(f, text="کد عطر:").pack(side="right")
+        self.code = tk.StringVar()
+        self.ce = ttk.Entry(f, textvariable=self.code, width=8, justify="center", font=app.F["head"])
+        self.ce.pack(side="right", padx=(4, 10))
+        ttk.Label(f, text="اویل ادج‌شده (گرم):").pack(side="right")
+        self.oil = tk.StringVar()
+        self.oe = ttk.Entry(f, textvariable=self.oil, width=8, justify="center", font=app.F["head"])
+        self.oe.pack(side="right", padx=(4, 10))
+        ttk.Button(f, text="+ افزودن (Enter)", style="Accent.TButton", command=self.add).pack(side="right", padx=6)
+        self.info = ttk.Label(f, text="", foreground=P["copper"])
+        self.info.pack(side="right", padx=10)
+        self.code.trace_add("write", lambda *a: self.show_info())
+        self.oil.trace_add("write", lambda *a: self.show_info())
+        self.ce.bind("<Return>", lambda e: self.oe.focus_set())
+        self.oe.bind("<Return>", lambda e: self.add())
+        labels = [item_label(r) for r in sorted(app.rows, key=lambda r: code_key(r["code"])) if r["active"]]
+        Suggest(self.ce, self.code, lambda: labels,
+                lambda lb: (self.code.set(lb.split(" — ")[0]), self.oe.focus_set()), width=420)
+        ttk.Label(m, text="کد را بنویسید ← Enter ← گرم اویل ← Enter (ردیف اضافه می‌شود و دوباره کد). آخر کار «ثبت همه». "
+                          "الکل به اندازه‌ی اویل × نسبت الکل اضافه می‌شود و از موجودی الکل هم کم می‌شود.",
+                  style="App.TLabel", foreground=P["muted"]).pack(anchor="e", pady=(6, 0))
+        self.tv = _card_tree(m, (("alc", "الکل", 70), ("ed_after", "ادج‌شده بعد", 100), ("ed_now", "ادج‌شده الان", 100),
+                                 ("oil_after", "اویل بعد", 85), ("oil_now", "اویل الان", 85), ("oil", "اویل ادج‌شده", 95),
+                                 ("name", "عطر", 260), ("code", "کد", 60)), None, anchors={"name": "e"}, stretch=("name",))
+        self.tv.tag_configure("neg", background=P["err_bg"])
+        ed = TreeEditMixin()
+        ed.make_editable(self.tv, ("oil",), self.edit)
+        self.tv.bind("<Delete>", lambda e: self.remove())
+        bar = ttk.Frame(m, style="App.TFrame")
+        bar.pack(fill="x", pady=(10, 0))
+        ttk.Button(bar, text="ثبت همه", style="Accent.TButton", command=self.apply).pack(side="left")
+        ttk.Button(bar, text="انصراف", command=self.destroy).pack(side="left", padx=8)
+        ttk.Button(bar, text="حذف ردیف", command=self.remove).pack(side="right")
+        self.sum = ttk.Label(bar, text="", style="App.TLabel")
+        self.sum.pack(side="right", padx=12)
+        fit_geometry(self, 1000, 560, 60, 40)
+        self.ce.focus_set()
+
+    def pending(self, code):
+        return sum(ln["oil"] for ln in self.lines if ln["code"] == code)
+
+    def show_info(self):
+        r = self.perf.get(clean_code(self.code.get()))
+        if not r:
+            self.info.configure(text="کد پیدا نشد" if self.code.get().strip() else "", foreground=P["err"])
+            return
+        o = num(self.oil.get(), 0) or 0
+        have = (r["oil"] or 0) - self.pending(r["code"])
+        self.info.configure(text="%s  ·  اویل: %s گرم%s" % (
+            ("%s %s" % (r["brand"] or "", r["name"] or "")).strip()[:40], fmt_g(have),
+            ("  ·  ادج‌شده +%s گرم" % fmt_g(o * (1 + r["ratio"]))) if o else ""),
+            foreground=P["err"] if o > have + 1e-9 else P["copper"])
+
+    def add(self):
+        code = clean_code(self.code.get())
+        r = self.perf.get(code)
+        if not r:
+            self.ce.focus_set()
+            return messagebox.showwarning(self.title(), "کد «%s» پیدا نشد." % self.code.get(), parent=self)
+        o = num(self.oil.get())
+        if not o or o <= 0:
+            self.oe.focus_set()
+            return
+        self.lines.append({"code": code, "oil": o})
+        self.code.set("")
+        self.oil.set("")
+        self.fill()
+        self.ce.focus_set()
+
+    def edit(self, iid, cname, v):
+        self.lines[int(iid)]["oil"] = max(0.0, v)
+        self.fill()
+
+    def remove(self):
+        for iid in sorted(self.tv.selection(), key=int, reverse=True):
+            del self.lines[int(iid)]
+        self.fill()
+
+    def fill(self):
+        self.tv.delete(*self.tv.get_children())
+        used = {}
+        tot_o = tot_e = 0.0
+        for i, ln in enumerate(self.lines):
+            r = self.perf[ln["code"]]
+            before_o = (r["oil"] or 0) - used.get(ln["code"], 0.0)
+            before_e = (r["edged"] or 0) + used.get(ln["code"], 0.0) * (1 + r["ratio"])
+            used[ln["code"]] = used.get(ln["code"], 0.0) + ln["oil"]
+            add = ln["oil"] * (1 + r["ratio"])
+            self.tv.insert("", "end", iid=str(i), tags=("neg",) if before_o - ln["oil"] < -1e-9 else (), values=(
+                fmt_g(ln["oil"] * r["ratio"]), fmt_g(before_e + add), fmt_g(before_e), fmt_g(before_o - ln["oil"]),
+                fmt_g(before_o), fmt_g(ln["oil"]), ("%s %s" % (r["brand"] or "", r["name"] or "")).strip(), ln["code"]))
+            tot_o += ln["oil"]
+            tot_e += add
+        self.sum.configure(text="%d ردیف   ·   اویل: %s گرم   ·   ادج‌شده: +%s گرم" % (len(self.lines), fmt_g(tot_o), fmt_g(tot_e)))
+
+    def apply(self):
+        if not self.lines:
+            return messagebox.showinfo(self.title(), "لیست خالی است.", parent=self)
+        neg = [ln["code"] for ln in self.lines if (self.perf[ln["code"]]["oil"] or 0) - self.pending(ln["code"]) < -1e-9]
+        if neg and not messagebox.askyesno(self.title(), "اویل این عطرها منفی می‌شود: %s\nباز هم ثبت شود؟" % "، ".join(sorted(set(neg))),
+                                           parent=self):
+            return
+        with self.db.tx("ثبت ادج: " + "، ".join("%s (%s گرم)" % (ln["code"], fmt_g(ln["oil"])) for ln in self.lines[:15])) as con:
+            b = self.app.new_batch(con, "edge", len(self.lines), note="ثبت ادج")
+            for ln in self.lines:
+                r = self.perf[ln["code"]]
+                self.app.move(con, b, "edge", ln["code"], oil=-ln["oil"], edged=ln["oil"] * (1 + r["ratio"]),
+                              note="نسبت الکل %s" % r["ratio"])
+                edge_alcohol(self.db, con, b, ln["oil"], r["ratio"], "الکل ادج %s" % ln["code"])
+        n = len(self.lines)
+        self.destroy()
+        self.app.refresh()
+        messagebox.showinfo(APP_TITLE, "ادج %d عطر ثبت شد. (قابل لغو از «تاریخچه‌ی ثبت‌ها»)" % n)
+
+
+# --------------------------------------------------------------------------- order planner (basket -> per-supplier orders)
+class OrderPlanner(tk.Toplevel):
+    """
+    The order basket: add perfumes (or materials) by hand, by tags/filters, or from the app's suggestions;
+    set quantities (one by one or for many at once); see what total stock will be after the order;
+    everything is grouped by supplier; export one file / text per supplier; turn it into tracked orders.
+    The basket is saved (shared through Google Drive) until it is ordered.
+    """
+
+    COLS = (("amount", "مبلغ", 90), ("price", "قیمت", 70), ("days", "کافی برای (روز)", 85), ("after", "کل بعد از سفارش", 105),
+            ("qty", "مقدار سفارش", 90), ("sugg", "پیشنهاد برنامه", 85), ("daily", "مصرف روزانه", 75),
+            ("now", "کل الان", 70), ("edged", "ادج‌شده", 65), ("name", "ساپلایر / عطر / کالا", 220), ("code", "کد", 50))
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app, self.db = app, app.db
+        self.title("سفارش به ساپلایرها")
+        self.configure(bg=P["app"])
+        self.transient(app)
+        m = ttk.Frame(self, padding=12, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        # --- add bar
+        top = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        top.pack(fill="x")
+        f = ttk.Frame(top, padding=8)
+        f.pack(fill="x")
+        ttk.Label(f, text="افزودن:").pack(side="right")
+        self.item = tk.StringVar()
+        self.cb = ttk.Combobox(f, textvariable=self.item, width=38, justify="right")
+        self.cb.pack(side="right", padx=4)
+        self.cb.bind("<Return>", lambda e: self.qe.focus_set())
+        Suggest(self.cb, self.item, lambda: self.labels, lambda lb: (self.item.set(lb), self.qe.focus_set()), width=480)
+        ttk.Label(f, text="مقدار:").pack(side="right")
+        self.qty = tk.StringVar()
+        self.qe = ttk.Entry(f, textvariable=self.qty, width=7, justify="center")
+        self.qe.pack(side="right", padx=4)
+        self.qe.bind("<Return>", lambda e: self.add_one())
+        ttk.Button(f, text="+", width=3, style="Accent.TButton", command=self.add_one).pack(side="right", padx=(0, 12))
+        ttk.Separator(f, orient="vertical").pack(side="right", fill="y", padx=6)
+        ttk.Button(f, text="انتخاب با تگ / فیلتر…", command=lambda: OrderPicker(self)).pack(side="right", padx=4)
+        ttk.Button(f, text="افزودن پیشنهادهای برنامه", command=self.add_suggestions).pack(side="right", padx=4)
+        ttk.Button(f, text="مواد اولیه‌ی کم", command=self.add_low_materials).pack(side="right", padx=4)
+        ttk.Button(f, text="سفارش‌های در راه", command=lambda: OrdersWindow(app)).pack(side="left")
+        # --- table
+        self.tv = _card_tree(m, (), None)
+        self.tv.configure(columns=[c for c, _, _ in self.COLS], show="tree headings", selectmode="extended")
+        self.tv.heading("#0", text="")
+        self.tv.column("#0", width=34, minwidth=34, stretch=False, anchor="e")
+        for c, h, w in self.COLS:
+            self.tv.heading(c, text=h)
+            self.tv.column(c, width=w, anchor="e" if c == "name" else "center", stretch=c == "name")
+        self.tv.tag_configure("sup", background=P["cream2"], font=app.F["head"])
+        self.tv.tag_configure("zero", foreground="#A89E94")
+        self.tv.tag_configure("short", foreground=P["err"])
+        ed = TreeEditMixin()
+        ed.make_editable(self.tv, ("qty",), self.edit_qty)
+        self.tv.bind("<Button-3>", self.menu)
+        self.tv.bind("<Delete>", lambda e: self.remove())
+        # --- bottom
+        bar = ttk.Frame(m, style="App.TFrame")
+        bar.pack(fill="x", pady=(8, 0))
+        ttk.Label(bar, text="مقدار برای انتخاب‌شده‌ها:", style="App.TLabel").pack(side="right")
+        self.bulk = tk.StringVar(value="500")
+        ttk.Entry(bar, textvariable=self.bulk, width=7, justify="center").pack(side="right", padx=4)
+        ttk.Button(bar, text="اعمال", command=self.apply_bulk).pack(side="right")
+        ttk.Button(bar, text="= پیشنهاد برنامه", command=self.apply_suggest).pack(side="right", padx=4)
+        ttk.Button(bar, text="تغییر ساپلایر…", command=self.change_supplier).pack(side="right", padx=(12, 4))
+        ttk.Button(bar, text="حذف از سبد", command=self.remove).pack(side="right", padx=4)
+        bar2 = ttk.Frame(m, style="App.TFrame")
+        bar2.pack(fill="x", pady=(8, 0))
+        ttk.Button(bar2, text="ثبت سفارش‌ها (در راه)", style="Accent.TButton", command=self.place_orders).pack(side="left")
+        ttk.Button(bar2, text="خروجی اکسل (هر ساپلایر جدا)", command=self.export).pack(side="left", padx=8)
+        ttk.Button(bar2, text="کپی متن برای ساپلایر انتخاب‌شده", command=self.copy_text).pack(side="left")
+        ttk.Button(bar2, text="خالی کردن سبد", command=self.clear).pack(side="left", padx=8)
+        self.sum = ttk.Label(bar2, text="", style="App.TLabel")
+        self.sum.pack(side="right")
+        ttk.Label(m, text="دوبار کلیک روی «مقدار سفارش» برای تغییر (Enter ردیف بعد). چند ردیف را با Ctrl/Shift انتخاب کنید و "
+                          "مقدار یا ساپلایر را یکجا عوض کنید. «کل بعد از سفارش» = ادج‌شده + (اویل + سفارش) × (۱ + نسبت الکل). "
+                          "سبد ذخیره می‌ماند تا سفارش را ثبت کنید.", style="App.TLabel", foreground=P["muted"],
+                  wraplength=1100, justify="right").pack(anchor="e", pady=(4, 0))
+        self.build_items()
+        self.fill()
+        fit_geometry(self, 1280, 740, 20, 10)
+
+    # ------------------------------------------------------------ data
+    def build_items(self):
+        self.perf = {r["code"]: r for r in self.app.rows}
+        self.mats = {m_["id"]: m_ for m_ in material_rows(self.db)}
+        self.items = {}
+        for r in sorted(self.app.rows, key=lambda r: code_key(r["code"])):
+            if r["active"]:
+                self.items[item_label(r)] = r["code"]
+        for mm in self.mats.values():
+            if mm["active"]:
+                self.items["ماده: %s" % mm["name"]] = "M:" + mm["id"]
+        self.labels = list(self.items)
+        self.cb.configure(values=self.labels[:300])
+        self.sups = {r["id"]: r for r in self.db.q("SELECT * FROM suppliers")}
+
+    def lines(self):
+        return self.db.q("SELECT * FROM draft_lines ORDER BY added, item")
+
+    def info(self, ln):
+        """computed numbers for a basket line"""
+        it, q = ln["item"], ln["qty"] or 0
+        if it.startswith("M:"):
+            mm = self.mats.get(it[2:])
+            if not mm:
+                return None
+            price = mm["prices"][-1]["price"] if mm["prices"] else None
+            return dict(code="", name="ماده: %s" % mm["name"], unit=mm["unit"] or "", edged=None, now=mm["stock"] or 0,
+                        daily=None, sugg=None, after=(mm["stock"] or 0) + q + (mm["on_order"] or 0), days=None, price=price,
+                        amount=price * q if price and q else None, sup=ln["supplier_id"] or mm["supplier_id"] or "")
+        r = self.perf.get(it)
+        if not r:
+            return None
+        k = 1 + r["ratio"]
+        after = (r["edged"] or 0) + ((r["oil"] or 0) + r["on_order"] + q) * k
+        price = r["prices"][-1]["price"] if r["prices"] else None
+        return dict(code=r["code"], name=("%s %s" % (r["brand"] or "", r["name"] or "")).strip(), unit="گرم",
+                    edged=r["edged"] or 0, now=r["potential"] + r["on_order"] * k, daily=r["daily"], sugg=r["suggest"],
+                    after=after, days=(after / r["daily"]) if r["daily"] > 0 else None, price=price,
+                    amount=price * q if price and q else None, sup=ln["supplier_id"] or r["supplier_id"] or "")
+
+    def grouped(self):
+        self.sups = {r["id"]: r for r in self.db.q("SELECT * FROM suppliers")}
+        g = {}
+        for ln in self.lines():
+            inf = self.info(ln)
+            if inf:
+                g.setdefault(inf["sup"], []).append((ln, inf))
+        return sorted(g.items(), key=lambda kv: (kv[0] == "", self.sup_name(kv[0])))
+
+    def sup_name(self, sid):
+        return self.sups[sid]["name"] if sid in self.sups else "— بدون ساپلایر —"
+
+    # ------------------------------------------------------------ table
+    def fill(self):
+        open_state = {iid: self.tv.item(iid, "open") for iid in self.tv.get_children()}
+        sel = self.tv.selection()
+        self.tv.delete(*self.tv.get_children())
+        n = tot_q = tot_amt = 0.0
+        groups = self.grouped()
+        for sid, rows in groups:
+            sq = sum(ln["qty"] or 0 for ln, inf in rows if inf["unit"] == "گرم")
+            samt = sum(inf["amount"] or 0 for _, inf in rows)
+            pid = "s:" + (sid or "-")
+            self.tv.insert("", "end", iid=pid, open=open_state.get(pid, True), tags=("sup",),
+                           values=(fmt_money(samt) if samt else "", "", "", "", ("%s گرم" % fmt_g(sq)) if sq else "", "", "", "",
+                                   "", "%s   (%d قلم)" % (self.sup_name(sid), len(rows)), ""))
+            for ln, inf in sorted(rows, key=lambda x: code_key(x[1]["code"] or "zz")):
+                q = ln["qty"] or 0
+                tags = ("zero",) if not q else (("short",) if inf["days"] is not None and inf["days"] < 14 else ())
+                self.tv.insert(pid, "end", iid=ln["item"], tags=tags, values=(
+                    fmt_money(inf["amount"]) if inf["amount"] else "", fmt_money(inf["price"]) if inf["price"] else "",
+                    ("%d" % inf["days"]) if inf["days"] is not None else "—", fmt_g(inf["after"]),
+                    ("%s %s" % (fmt_g(q), "" if inf["unit"] == "گرم" else inf["unit"])).strip() if q else "—",
+                    fmt_g(inf["sugg"]) if inf["sugg"] else "—", fmt_g(inf["daily"]) if inf["daily"] else "—",
+                    fmt_g(inf["now"]), fmt_g(inf["edged"]) if inf["edged"] is not None else "", inf["name"], inf["code"]))
+                n += 1
+                tot_q += q if inf["unit"] == "گرم" else 0
+                tot_amt += inf["amount"] or 0
+        for s in sel:
+            if self.tv.exists(s):
+                self.tv.selection_add(s)
+        self.sum.configure(text="%d قلم   ·   %d ساپلایر   ·   %s گرم اویل   ·   مبلغ تقریبی %s" % (
+            n, len(groups), fmt_g(tot_q), fmt_money(tot_amt)))
+
+    def selected_items(self):
+        out = []
+        for iid in self.tv.selection():
+            if iid.startswith("s:"):
+                out += list(self.tv.get_children(iid))
+            else:
+                out.append(iid)
+        return list(dict.fromkeys(out))
+
+    # ------------------------------------------------------------ add
+    def filt(self, e):
+        if e.keysym in ("Up", "Down", "Return", "Escape"):
+            return
+        t = L.norm_search(self.item.get())
+        self.cb.configure(values=[x for x in self.labels if t in L.norm_search(x)][:300] if t else self.labels[:300])
+
+    def add_items(self, pairs, desc):
+        """pairs: [(item, qty or None)]; existing lines keep their quantity unless a new one is given"""
+        have = {ln["item"]: ln for ln in self.lines()}
+        with self.db.tx(desc) as con:
+            for it, q in pairs:
+                if it in have:
+                    if q is not None:
+                        con.execute("UPDATE draft_lines SET qty=? WHERE item=?", (q, it))
+                else:
+                    con.execute("INSERT INTO draft_lines(item, qty, supplier_id, note, added) VALUES(?,?,?,?,?)",
+                                (it, q or 0, None, "", now_iso()))
+        self.fill()
+
+    def add_one(self):
+        lb = self.item.get()
+        it = self.items.get(lb)
+        if not it:
+            c = clean_code(lb)
+            it = c if c in self.perf else None
+        if not it:
+            return messagebox.showwarning(self.title(), "از لیست انتخاب کنید (کد یا اسم را تایپ کنید).", parent=self)
+        q = num(self.qty.get())
+        self.add_items([(it, q)], "سبد سفارش: افزودن %s" % lb[:40])
+        self.item.set("")
+        self.qty.set("")
+        self.cb.focus_set()
+
+    def add_suggestions(self):
+        rows = [r for r in self.app.rows if r["active"] and r["suggest"] > 0]
+        if not rows:
+            return messagebox.showinfo(self.title(), "برنامه الان برای هیچ عطری پیشنهاد سفارش ندارد.", parent=self)
+        self.add_items([(r["code"], r["suggest"]) for r in rows], "سبد سفارش: %d پیشنهاد برنامه" % len(rows))
+
+    def add_low_materials(self):
+        mats = [mm for mm in self.mats.values() if mm["active"] and mm["is_low"]]
+        if not mats:
+            return messagebox.showinfo(self.title(), "ماده‌ی اولیه‌ی کم نیست.", parent=self)
+        self.add_items([("M:" + mm["id"], max(0.0, (mm["low"] or 0) * 2 - (mm["stock"] or 0)) or None) for mm in mats],
+                       "سبد سفارش: %d ماده‌ی اولیه‌ی کم" % len(mats))
+
+    # ------------------------------------------------------------ edit
+    def edit_qty(self, iid, cname, v):
+        if iid.startswith("s:"):
+            return
+        with self.db.tx("سبد سفارش: مقدار %s = %s" % (iid, fmt_g(v))) as con:
+            con.execute("UPDATE draft_lines SET qty=? WHERE item=?", (max(0.0, v), iid))
+        self.fill()
+
+    def apply_bulk(self):
+        its = self.selected_items()
+        v = num(self.bulk.get())
+        if not its or v is None:
+            return messagebox.showinfo(self.title(), "چند ردیف (یا یک ساپلایر) را انتخاب کنید و مقدار را بنویسید.", parent=self)
+        with self.db.tx("سبد سفارش: مقدار %s برای %d قلم" % (fmt_g(v), len(its))) as con:
+            for it in its:
+                con.execute("UPDATE draft_lines SET qty=? WHERE item=?", (max(0.0, v), it))
+        self.fill()
+
+    def apply_suggest(self):
+        its = self.selected_items()
+        if not its:
+            return
+        with self.db.tx("سبد سفارش: مقدار = پیشنهاد برنامه برای %d قلم" % len(its)) as con:
+            for it in its:
+                r = self.perf.get(it)
+                if r:
+                    con.execute("UPDATE draft_lines SET qty=? WHERE item=?", (r["suggest"] or 0, it))
+        self.fill()
+
+    def change_supplier(self, its=None):
+        its = its or self.selected_items()
+        if not its:
+            return messagebox.showinfo(self.title(), "اول ردیف‌ها را انتخاب کنید.", parent=self)
+        d = Dialog(self.app, "تغییر ساپلایر")
+        names = sorted(x["name"] for x in self.sups.values())
+        v = tk.StringVar()
+        d.row("ساپلایر:", ttk.Combobox(d.body, textvariable=v, values=names, width=28, justify="right"),
+              "اسم جدید بنویسید تا ساپلایر جدید ساخته شود")
+        keep = tk.BooleanVar(value=True)
+        ttk.Checkbutton(d.body, text="ساپلایر همیشگی این عطرها هم همین شود", variable=keep).grid(row=d.r, column=0, columnspan=2, sticky="e")
+        d.r += 1
+
+        def ok():
+            name = v.get().strip()
+            if not name:
+                return d.err("ساپلایر را انتخاب کنید.")
+            with self.db.tx("سبد سفارش: ساپلایر «%s» برای %d قلم" % (name, len(its))) as con:
+                sid = supplier_id(con, name)
+                for it in its:
+                    con.execute("UPDATE draft_lines SET supplier_id=? WHERE item=?", (sid, it))
+                    if keep.get():
+                        if it.startswith("M:"):
+                            con.execute("UPDATE materials SET supplier_id=? WHERE id=?", (sid, it[2:]))
+                        else:
+                            con.execute("UPDATE perfumes SET supplier_id=? WHERE code=?", (sid, it))
+            d.destroy()
+            self.app.refresh()
+            self.build_items()
+            self.fill()
+        d.buttons("اعمال", ok)
+        d.place()
+
+    def remove(self):
+        its = self.selected_items()
+        if not its:
+            return
+        with self.db.tx("سبد سفارش: حذف %d قلم" % len(its)) as con:
+            for it in its:
+                con.execute("DELETE FROM draft_lines WHERE item=?", (it,))
+        self.fill()
+
+    def clear(self):
+        if self.lines() and messagebox.askyesno(self.title(), "سبد سفارش خالی شود؟", parent=self):
+            with self.db.tx("خالی کردن سبد سفارش") as con:
+                con.execute("DELETE FROM draft_lines")
+            self.fill()
+
+    def menu(self, e):
+        iid = self.tv.identify_row(e.y)
+        if not iid:
+            return
+        if iid not in self.tv.selection():
+            self.tv.selection_set(iid)
+        mn = tk.Menu(self, tearoff=0, font=self.app.F["base"])
+        mn.add_command(label="مقدار = پیشنهاد برنامه", command=self.apply_suggest)
+        mn.add_command(label="مقدار = %s" % self.bulk.get(), command=self.apply_bulk)
+        mn.add_command(label="تغییر ساپلایر…", command=self.change_supplier)
+        mn.add_separator()
+        mn.add_command(label="حذف از سبد", command=self.remove)
+        try:
+            mn.tk_popup(e.x_root, e.y_root)
+        finally:
+            mn.grab_release()
+
+    # ------------------------------------------------------------ output
+    def supplier_of_selection(self):
+        s = self.tv.selection()
+        if not s:
+            return None
+        iid = s[0]
+        if not iid.startswith("s:"):
+            iid = self.tv.parent(iid)
+        return iid[2:] if iid[2:] != "-" else ""
+
+    def copy_text(self):
+        sid = self.supplier_of_selection()
+        if sid is None:
+            return messagebox.showinfo(self.title(), "یک ساپلایر (یا یکی از ردیف‌هایش) را انتخاب کنید.", parent=self)
+        rows = dict(self.grouped()).get(sid, [])
+        rows = [(ln, inf) for ln, inf in rows if ln["qty"]]
+        if not rows:
+            return messagebox.showinfo(self.title(), "برای این ساپلایر مقداری وارد نشده است.", parent=self)
+        out = ["سلام، سفارش عطر حال — %s" % today_j(), ""]
+        for ln, inf in sorted(rows, key=lambda x: code_key(x[1]["code"] or "zz")):
+            out.append("• %s%s : %s %s" % (inf["name"], (" (کد %s)" % inf["code"]) if inf["code"] else "", fmt_g(ln["qty"]),
+                                           inf["unit"]))
+        out += ["", "ممنون"]
+        self.clipboard_clear()
+        self.clipboard_append("\n".join(out))
+        messagebox.showinfo(self.title(), "متن سفارش «%s» کپی شد (%d قلم)؛ در تلگرام / واتساپ Paste کنید." % (
+            self.sup_name(sid), len(rows)), parent=self)
+
+    def export(self):
+        groups = [(sid, [(ln, inf) for ln, inf in rows if ln["qty"]]) for sid, rows in self.grouped()]
+        groups = [(sid, rows) for sid, rows in groups if rows]
+        if not groups:
+            return messagebox.showinfo(self.title(), "هیچ ردیفی مقدار سفارش ندارد.", parent=self)
+        p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                         initialfile="سفارش-ساپلایرها-%s.xlsx" % today_j().replace("/", "-"),
+                                         filetypes=[("Excel", "*.xlsx")])
+        if not p:
+            return
+        import openpyxl
+        from openpyxl.styles import Font
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "خلاصه"
+        ws.append(["سفارش به ساپلایرها — %s" % today_j()])
+        ws["A1"].font = Font(bold=True, size=12)
+        ws.append(["ساپلایر", "تلفن / تماس", "تعداد قلم", "جمع اویل (گرم)", "مبلغ تقریبی"])
+        for sid, rows in groups:
+            sp = self.sups.get(sid)
+            ws.append([self.sup_name(sid), ((sp["phone"] or "") + " " + (sp["contact"] or "")).strip() if sp else "", len(rows),
+                       sum(ln["qty"] or 0 for ln, inf in rows if inf["unit"] == "گرم"), sum(inf["amount"] or 0 for _, inf in rows) or None])
+        _xl_style(ws, 2, 5, [24, 24, 10, 16, 16])
+        head = ["کد", "عطر / کالا", "مقدار سفارش", "واحد", "قیمت", "مبلغ", "ادج‌شده الان", "کل الان", "کل بعد از سفارش",
+                "مصرف روزانه", "کافی برای (روز)"]
+        for sid, rows in groups:
+            title = re.sub(r"[\\/*?:\[\]]", "", self.sup_name(sid))[:28] or "ساپلایر"
+            w = wb.create_sheet(title)
+            w.append(["سفارش برای: %s — %s" % (self.sup_name(sid), today_j())])
+            w["A1"].font = Font(bold=True, size=12)
+            w.append(head)
+            for ln, inf in sorted(rows, key=lambda x: code_key(x[1]["code"] or "zz")):
+                w.append([inf["code"], inf["name"], ln["qty"] or 0, inf["unit"], inf["price"], inf["amount"],
+                          round(inf["edged"], 1) if inf["edged"] is not None else None, round(inf["now"], 1),
+                          round(inf["after"], 1), round(inf["daily"], 1) if inf["daily"] else None,
+                          int(inf["days"]) if inf["days"] is not None else None])
+            n = w.max_row
+            w.append(["", "جمع", "=SUM(C3:C%d)" % n, "", "", "=SUM(F3:F%d)" % n])
+            _xl_style(w, 2, len(head), [8, 34, 12, 7, 11, 13, 12, 11, 15, 11, 13])
+            w.print_options.gridLines = True
+        wb.save(p)
+        L.open_path(p)
+
+    def place_orders(self):
+        groups = [(sid, [(ln, inf) for ln, inf in rows if ln["qty"]]) for sid, rows in self.grouped()]
+        groups = [(sid, rows) for sid, rows in groups if rows]
+        if not groups:
+            return messagebox.showinfo(self.title(), "هیچ ردیفی مقدار ندارد.", parent=self)
+        zero = sum(1 for _, rows in self.grouped() for ln, _ in rows if not ln["qty"])
+        if not messagebox.askyesno(self.title(), "%d سفارش ثبت شود (%s)؟\nبعد از ثبت، این مقدارها «در راه» حساب می‌شوند و از سبد "
+                                                 "برداشته می‌شوند.%s" % (len(groups), "، ".join(self.sup_name(s) for s, _ in groups),
+                                                                         ("\n(%d ردیف بدون مقدار در سبد می‌ماند)" % zero) if zero else ""),
+                                   parent=self):
+            return
+        with self.db.tx("ثبت %d سفارش خرید از سبد: %s" % (len(groups), "، ".join(self.sup_name(s) for s, _ in groups))) as con:
+            for sid, rows in groups:
+                oid = new_id()
+                con.execute("INSERT INTO orders(id, ts, supplier_id, status) VALUES(?,?,?, 'open')", (oid, now_iso(), sid or None))
+                for ln, inf in rows:
+                    con.execute("INSERT INTO order_lines(id, order_id, item, qty, price) VALUES(?,?,?,?,?)",
+                                (new_id(), oid, ln["item"], ln["qty"], inf["price"]))
+                    con.execute("DELETE FROM draft_lines WHERE item=?", (ln["item"],))
+        self.app.refresh()
+        self.build_items()
+        self.fill()
+        if messagebox.askyesno(self.title(), "سفارش‌ها ثبت شدند و «در راه» هستند.\nپنجره‌ی «سفارش‌های در راه» باز شود؟", parent=self):
+            OrdersWindow(self.app)
+
+
+class OrderPicker(tk.Toplevel):
+    """choose perfumes for the basket by tags / supplier / condition, with check boxes"""
+
+    def __init__(self, planner):
+        super().__init__(planner)
+        self.pl, self.app, self.db = planner, planner.app, planner.db
+        self.title("انتخاب عطرها برای سفارش")
+        self.configure(bg=P["app"])
+        self.transient(planner)
+        m = ttk.Frame(self, padding=12, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        tf = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        tf.pack(fill="x")
+        ti = ttk.Frame(tf, padding=8)
+        ti.pack(fill="x")
+        ttk.Label(ti, text="تگ‌ها (هر کدام که تیک بخورد):").grid(row=0, column=9, sticky="ne")
+        self.tagv = {}
+        tags = self.db.q("SELECT * FROM tags ORDER BY name")
+        st = ttk.Style(self)
+        for i, t in enumerate(tags):
+            v = tk.BooleanVar()
+            self.tagv[t["name"]] = v
+            sn = "P%s.TCheckbutton" % t["id"]
+            st.configure(sn, foreground=tag_color(t))
+            ttk.Checkbutton(ti, text=t["name"], variable=v, style=sn, command=self.fill).grid(row=i // 4, column=8 - i % 4, sticky="e", padx=6)
+        r2 = ttk.Frame(m, style="App.TFrame")
+        r2.pack(fill="x", pady=(8, 0))
+        ttk.Label(r2, text="ساپلایر:", style="App.TLabel").pack(side="right")
+        self.sup = tk.StringVar(value="همه")
+        cb = ttk.Combobox(r2, textvariable=self.sup, state="readonly", width=14, justify="right",
+                          values=["همه", "بدون ساپلایر"] + [x["name"] for x in self.db.q("SELECT name FROM suppliers ORDER BY name")])
+        cb.pack(side="right", padx=(4, 12))
+        cb.bind("<<ComboboxSelected>>", lambda e: self.fill())
+        ttk.Label(r2, text="شرط:", style="App.TLabel").pack(side="right")
+        self.cond = tk.StringVar(value="همه")
+        cb2 = ttk.Combobox(r2, textvariable=self.cond, state="readonly", width=22, justify="right",
+                           values=["همه", "پیشنهاد سفارش دارد", "کمتر از N روز موجودی", "کل کمتر از N گرم", "فروش داشته"])
+        cb2.pack(side="right", padx=4)
+        cb2.bind("<<ComboboxSelected>>", lambda e: self.fill())
+        self.n = tk.StringVar(value="30")
+        ne = ttk.Entry(r2, textvariable=self.n, width=6, justify="center")
+        ne.pack(side="right", padx=4)
+        ne.bind("<KeyRelease>", lambda e: self.fill())
+        ttk.Label(r2, text="جستجو:", style="App.TLabel").pack(side="right", padx=(12, 0))
+        self.q = tk.StringVar()
+        qe = ttk.Entry(r2, textvariable=self.q, width=16, justify="right")
+        qe.pack(side="right", padx=4)
+        qe.bind("<KeyRelease>", lambda e: self.fill())
+        self.tv = _card_tree(m, (("sugg", "پیشنهاد", 80), ("days", "روز تا اتمام", 85), ("now", "کل الان", 80), ("sup", "ساپلایر", 110),
+                                 ("tags", "تگ‌ها", 170), ("name", "عطر", 240), ("code", "کد", 56), ("on", "✓", 34)), None,
+                             anchors={"name": "e", "tags": "e", "sup": "e"}, stretch=("name",))
+        self.tv.bind("<Double-1>", lambda e: self.toggle(self.tv.identify_row(e.y)))
+        self.tv.bind("<space>", lambda e: [self.toggle(i, refill=False) for i in self.tv.selection()] and self.fill())
+        self.checked = set()
+        bar = ttk.Frame(m, style="App.TFrame")
+        bar.pack(fill="x", pady=(8, 0))
+        ttk.Button(bar, text="انتخاب همه‌ی لیست", command=lambda: self.all(True)).pack(side="right")
+        ttk.Button(bar, text="هیچ‌کدام", command=lambda: self.all(False)).pack(side="right", padx=6)
+        ttk.Label(bar, text="مقدار:", style="App.TLabel").pack(side="right", padx=(16, 0))
+        self.qmode = tk.StringVar(value="پیشنهاد برنامه")
+        ttk.Combobox(bar, textvariable=self.qmode, values=["پیشنهاد برنامه", "خالی (بعداً)", "مقدار ثابت:"], state="readonly",
+                     width=14, justify="right").pack(side="right", padx=4)
+        self.fixed = tk.StringVar(value="500")
+        ttk.Entry(bar, textvariable=self.fixed, width=6, justify="center").pack(side="right")
+        ttk.Button(bar, text="افزودن به سبد", style="Accent.TButton", command=self.add).pack(side="left")
+        self.cnt = ttk.Label(bar, text="", style="App.TLabel")
+        self.cnt.pack(side="left", padx=10)
+        self.fill()
+        fit_geometry(self, 1050, 640, 80, 40)
+
+    def rows(self):
+        want = {n for n, v in self.tagv.items() if v.get()}
+        t = L.norm_search(self.q.get()) if self.q.get().strip() else ""
+        c, n = self.cond.get(), num(self.n.get(), 0) or 0
+        out = []
+        for r in sorted(self.app.rows, key=lambda r: code_key(r["code"])):
+            if not r["active"]:
+                continue
+            if want and not want & {x["name"] for x in r["tags"]}:
+                continue
+            s = self.sup.get()
+            if s == "بدون ساپلایر" and r["supplier"]:
+                continue
+            if s not in ("همه", "بدون ساپلایر") and r["supplier"] != s:
+                continue
+            if t and t not in L.norm_search("%s %s %s" % (r["code"], r["brand"] or "", r["name"] or "")):
+                continue
+            if c == "پیشنهاد سفارش دارد" and not r["suggest"] > 0:
+                continue
+            if c == "کمتر از N روز موجودی" and not (r["days_left"] is not None and r["days_left"] < n):
+                continue
+            if c == "کل کمتر از N گرم" and not r["potential"] < n:
+                continue
+            if c == "فروش داشته" and not r["sold"] > 0:
+                continue
+            out.append(r)
+        return out
+
+    def fill(self):
+        self.tv.delete(*self.tv.get_children())
+        rows = self.rows()
+        for r in rows:
+            self.tv.insert("", "end", iid=r["code"], values=(fmt_g(r["suggest"]) if r["suggest"] else "—",
+                                                             ("%d" % r["days_left"]) if r["days_left"] is not None else "—",
+                                                             fmt_g(r["potential"]), r["supplier"], "، ".join(x["name"] for x in r["tags"]),
+                                                             ("%s %s" % (r["brand"] or "", r["name"] or "")).strip(), r["code"],
+                                                             "✓" if r["code"] in self.checked else ""))
+        self.cnt.configure(text="%d عطر در لیست · %d انتخاب شده" % (len(rows), len(self.checked)))
+
+    def toggle(self, iid, refill=True):
+        if not iid:
+            return
+        self.checked.symmetric_difference_update({iid})
+        if refill:
+            self.fill()
+
+    def all(self, on):
+        codes = {r["code"] for r in self.rows()}
+        if on:
+            self.checked |= codes
+        else:
+            self.checked -= codes
+        self.fill()
+
+    def add(self):
+        if not self.checked:
+            return messagebox.showinfo(self.title(), "عطرها را تیک بزنید (دوبار کلیک یا «انتخاب همه‌ی لیست»).", parent=self)
+        mode = self.qmode.get()
+        perf = {r["code"]: r for r in self.app.rows}
+        pairs = []
+        for c in sorted(self.checked, key=code_key):
+            if mode == "پیشنهاد برنامه":
+                q = perf[c]["suggest"] or None
+            elif mode.startswith("مقدار ثابت"):
+                q = num(self.fixed.get())
+            else:
+                q = None
+            pairs.append((c, q))
+        self.pl.add_items(pairs, "سبد سفارش: %d عطر از انتخاب با تگ/فیلتر" % len(pairs))
         self.destroy()
 
 
