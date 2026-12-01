@@ -25,7 +25,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "1.3"
+VERSION = "1.4"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -240,6 +240,28 @@ KIND_NAMES = {"sale_site": "فروش سایت", "sale_shop": "فروش حضور�
               "edged_in": "ورود عطر ادج‌شده"}
 
 
+def _log_entry(r):
+    return {"t": r.get("t", 0), "ts": r.get("ts", ""), "user": r.get("user") or r.get("who") or "",
+            "who": r.get("who") or "", "pc": r.get("pc", ""), "desc": r.get("desc") or describe_ops(r.get("ops", [])),
+            "n": len(r.get("ops", []))}
+
+
+_TABLE_FA = {"perfumes": "عطرها", "suppliers": "ساپلایرها", "tags": "تگ‌ها", "perfume_tags": "تگ عطرها",
+             "prices": "قیمت‌ها", "batches": "ثبت‌ها", "movements": "گردش موجودی", "settings": "تنظیمات"}
+
+
+def describe_ops(ops):
+    """fallback description for records written without one (version 1.0-1.3)"""
+    tabs = []
+    for sql, _ in ops or []:
+        m = re.search(r"(?:INTO|UPDATE|FROM)\s+(\w+)", sql, re.I)
+        if m:
+            t = _TABLE_FA.get(m.group(1), m.group(1))
+            if t not in tabs:
+                tabs.append(t)
+    return "تغییر در " + "، ".join(tabs[:4]) if tabs else "تغییر"
+
+
 def new_id():
     return uuid.uuid4().hex[:16]
 
@@ -265,13 +287,15 @@ class DB:
     changes, all journals are replayed in time order into an in-memory database.
     """
 
-    def __init__(self, folder, pc_id):
+    def __init__(self, folder, pc_id, user=""):
+        self.user = user or computer_name()
         self.folder = folder
         self.path = folder
         os.makedirs(folder, exist_ok=True)
         self.pc = pc_id
         self.own = os.path.join(folder, "journal-%s.jsonl" % pc_id)
         self.seq = 0
+        self.last_write = None
         self.settings = dict(DEFAULT_SETTINGS)
         self.reload()
 
@@ -315,6 +339,8 @@ class DB:
                 if r.get("pc") == self.pc:
                     self.seq = max(self.seq, int(r.get("seq") or 0))
         recs.sort(key=lambda r: (r.get("t", 0), r.get("pc", ""), r.get("seq", 0)))
+        self.log = [_log_entry(r) for r in recs]
+        self.loaded_at = datetime.datetime.now()
         self.errors = 0
         for r in recs:
             for sql, args in r.get("ops", []):
@@ -339,18 +365,24 @@ class DB:
     def one(self, sql, args=()):
         return self.con.execute(sql, args).fetchone()
 
-    def tx(self):
-        return _Tx(self)
+    def tx(self, desc=""):
+        return _Tx(self, desc)
 
-    def _append(self, ops):
+    def _append(self, ops, desc=""):
         self.seq += 1
         rec = {"pc": self.pc, "seq": self.seq, "t": datetime.datetime.now().timestamp(), "ts": now_iso(),
-               "who": computer_name(), "ops": ops}
+               "who": computer_name(), "user": self.user, "desc": desc or describe_ops(ops), "ops": ops}
         line = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
         with open(self.own, "a", encoding="utf-8") as f:
             f.write(line)
             f.flush()
             os.fsync(f.fileno())
+        self.last_write = datetime.datetime.now()
+        self.log.append(_log_entry(rec))
+        try:
+            self.sig_own = os.path.getsize(self.own)
+        except OSError:
+            pass
 
     def load_settings(self):
         for r in self.q("SELECT key, value FROM settings"):
@@ -361,7 +393,7 @@ class DB:
                 self.settings[k] = v
 
     def save_settings(self, d):
-        with self.tx() as con:
+        with self.tx("تغییر تنظیمات: " + "، ".join("%s=%s" % (k, v) for k, v in d.items())) as con:
             for k, v in d.items():
                 con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)", (k, str(v)))
         self.load_settings()
@@ -371,7 +403,7 @@ class DB:
 
     # ---- copy everything from another sqlite database (old single-file data, or the current data)
     def snapshot_from(self, src_con):
-        with self.tx() as con:
+        with self.tx("انتقال همه‌ی داده به این پوشه") as con:
             for t in TABLES:
                 try:
                     rows = src_con.execute("SELECT * FROM %s" % t).fetchall()
@@ -406,7 +438,7 @@ class DB:
     def seed_auto_tags(self):
         if self.settings.get("auto_tags_seeded"):
             return
-        with self.tx() as con:
+        with self.tx("ساخت تگ‌های خودکار نمونه") as con:
             for name, color, field, op, val in (("رو به اتمام", "#B3261E", "potential", "<", 150.0),
                                                 ("موجودی زیاد", "#2E7D46", "potential", ">", 1000.0)):
                 con.execute("INSERT OR IGNORE INTO tags(id, name, color, multiplier, notes, rule_field, rule_op, rule_value) "
@@ -418,7 +450,7 @@ class DB:
         if self.one("SELECT COUNT(*) c FROM perfumes")["c"]:
             return 0
         data = L.perfume_data() if hasattr(L, "perfume_data") else {}
-        with self.tx() as con:
+        with self.tx("اضافه شدن %d عطر از لیست برنامه‌ی لیبل" % len(data)) as con:
             for code, d in data.items():
                 con.execute("INSERT OR IGNORE INTO perfumes(code, name, brand) VALUES(?,?,?)",
                             (str(code), d.get("name", ""), d.get("brand", "")))
@@ -433,8 +465,9 @@ class DB:
 class _Tx:
     """BEGIN ... COMMIT on the in-memory database; the writes are also appended to this computer's journal."""
 
-    def __init__(self, db):
+    def __init__(self, db, desc=""):
         self.db = db
+        self.desc = desc
         self.ops = []
 
     def __enter__(self):
@@ -455,7 +488,7 @@ class _Tx:
         if et is None:
             try:
                 if self.ops:
-                    self.db._append(self.ops)
+                    self.db._append(self.ops, self.desc)
             except Exception:
                 self.db.con.execute("ROLLBACK")
                 raise
@@ -642,6 +675,93 @@ def parse_site_sales(path):
                         qty=int(it.get("qty") or 1), body=bool(it.get("body")), sign=1, kind_text="فروش سایت",
                         name=it.get("english") or it.get("text", "")[:60], ref="", date=""))
     return out
+
+
+# --------------------------------------------------------------------------- Google Drive sync status
+_DRIVE_PROC = {"t": None, "v": None}
+
+
+def drive_app_running(force=False):
+    """True/False if we can tell whether Google Drive for desktop is running, None if unknown."""
+    now = datetime.datetime.now()
+    if not force and _DRIVE_PROC["t"] and (now - _DRIVE_PROC["t"]).seconds < 25:
+        return _DRIVE_PROC["v"]
+    v = None
+    try:
+        import subprocess
+        if L.IS_WIN:
+            out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq GoogleDriveFS.exe", "/NH"], capture_output=True,
+                                 text=True, timeout=8, creationflags=0x08000000).stdout
+            v = "googledrivefs.exe" in out.lower()
+        elif IS_MAC:
+            v = subprocess.run(["pgrep", "-f", "Google Drive"], capture_output=True, timeout=8).returncode == 0
+    except Exception:
+        v = None
+    _DRIVE_PROC.update(t=now, v=v)
+    return v
+
+
+def in_google_drive(folder):
+    f = os.path.abspath(folder or "")
+    low = f.lower().replace("\\", "/")
+    if any(k in low for k in ("google drive", "googledrive", "/my drive", "/cloudstorage/google", "drivefs",
+                              "shared drives", "shortcut-targets-by-id")):
+        return True
+    if L.IS_WIN:
+        try:
+            import ctypes
+            root = os.path.splitdrive(f)[0] + "\\"
+            buf = ctypes.create_unicode_buffer(261)
+            if ctypes.windll.kernel32.GetVolumeInformationW(root, buf, 261, None, None, None, None, 0):
+                return "google" in buf.value.lower()
+        except Exception:
+            pass
+    return False
+
+
+def computers(db):
+    """latest activity per computer, from everybody's journal records"""
+    by = {}
+    for e in db.log:
+        d = by.setdefault(e["pc"], {"pc": e["pc"], "user": e["user"], "who": e["who"], "n": 0, "t": 0, "ts": ""})
+        d["n"] += 1
+        if e["t"] >= d["t"]:
+            d.update(t=e["t"], ts=e["ts"], user=e["user"] or d["user"], who=e["who"] or d["who"])
+    for f in journal_files(db.folder):
+        n = os.path.basename(f)
+        pc = n[len("journal-"):].split(".jsonl")[0].split(" (")[0]
+        if pc not in by:
+            by[pc] = {"pc": pc, "user": "", "who": "", "n": 0, "t": 0, "ts": ""}
+    return sorted(by.values(), key=lambda d: -d["t"])
+
+
+def sync_state(db, force=False):
+    now = datetime.datetime.now()
+    t = now.strftime("%H:%M:%S")
+    st = {"checked": t, "reachable": False, "drive": False, "app": None}
+    try:
+        st["reachable"] = os.path.isdir(db.folder) and os.access(db.folder, os.W_OK)
+    except OSError:
+        pass
+    st["drive"] = in_google_drive(db.folder)
+    st["app"] = drive_app_running(force) if st["drive"] else None
+    recent = db.last_write and (now - db.last_write).total_seconds() < 45
+    if not st["reachable"]:
+        c, fg, txt = "#B3261E", P["err"], "پوشه‌ی داده در دسترس نیست — تغییرات ذخیره نمی‌شود"
+    elif not st["drive"]:
+        c, fg, txt = "#8C8178", P["muted"], "فقط روی همین کامپیوتر (پوشه در Google Drive نیست)"
+    elif st["app"] is False:
+        c, fg, txt = "#B3261E", P["err"], "Google Drive باز نیست — همگام نمی‌شود"
+    elif db.partial:
+        c, fg, txt = "#E0A100", P["amb"], "در حال دریافت تغییرات از Google Drive…"
+    elif recent:
+        c, fg, txt = "#E0A100", P["amb"], "در حال ارسال تغییرات به Google Drive…"
+    else:
+        c, fg, txt = "#2E7D46", P["ok"], "همگام با Google Drive"
+    st.update(color=c, fg=fg, text="%s   ·   %d کامپیوتر   ·   آخرین بررسی %s" % (
+        txt, max(1, len(computers(db))), db.loaded_at.strftime("%H:%M:%S") if getattr(db, "loaded_at", None) else t),
+        status=txt)
+    return st
 
 
 # --------------------------------------------------------------------------- coloured tag chips
@@ -834,17 +954,20 @@ class App(tk.Tk):
         self.bind("<FocusIn>", self.on_focus)
         self._last_refresh = datetime.datetime.now()
         self.after(30000, self.sync_tick)
+        self.after(200, self.update_sync_status)
+        if not self.local.get("user_name"):
+            self.after(400, self.ask_user_name)
 
     # ---------------------------------------------------------------- data file
     def open_db(self, folder, first=False):
         try:
-            db = DB(folder, pc_id(self.local))
+            db = DB(folder, pc_id(self.local), self.user_name())
         except Exception as e:
             messagebox.showerror(APP_TITLE, "باز کردن پوشه‌ی داده ممکن نشد:\n%s\n\n%s" % (folder, e))
             if not first:
                 return False
             folder = default_data_dir()
-            db = DB(folder, pc_id(self.local))
+            db = DB(folder, pc_id(self.local), self.user_name())
         self.db = db
         self.local["data_dir"] = folder
         save_local(self.local)
@@ -868,6 +991,18 @@ class App(tk.Tk):
                                            "موجودی‌ها صفر است؛ از «ورود اکسل موجودی» یا ویرایش هر عطر وارد کنید." % n)
         return True
 
+    def user_name(self):
+        return (self.local.get("user_name") or "").strip() or computer_name()
+
+    def ask_user_name(self):
+        from tkinter import simpledialog
+        n = simpledialog.askstring(APP_TITLE, "اسم شما روی این کامپیوتر\n(در «گزارش فعالیت» کنار هر کار نوشته می‌شود):",
+                                   initialvalue=computer_name(), parent=self)
+        self.local["user_name"] = (n or "").strip() or computer_name()
+        save_local(self.local)
+        self.db.user = self.local["user_name"]
+        self.refresh()
+
     def sync_tick(self):
         """every 30 s: if another computer's journal changed (Drive synced something), reload"""
         try:
@@ -876,7 +1011,25 @@ class App(tk.Tk):
                 self.refresh()
         except Exception:
             pass
+        self.update_sync_status()
         self.after(30000, self.sync_tick)
+
+    def sync_now(self):
+        self.sync_lbl.configure(text="در حال همگام‌سازی…", fg=P["amb"])
+        self.sync_dot.configure(fg="#E0A100")
+        self.update_idletasks()
+        try:
+            self.db.reload()
+        except Exception as e:
+            messagebox.showerror(APP_TITLE, "خواندن داده ممکن نشد:\n%s" % e, parent=self)
+        self.refresh()
+        self.update_sync_status(force=True)
+
+    def update_sync_status(self, force=False):
+        st = sync_state(self.db, force)
+        self.sync_state = st
+        self.sync_dot.configure(fg=st["color"])
+        self.sync_lbl.configure(text=st["text"], fg=st["fg"])
 
     def on_focus(self, e):
         # another computer may have changed the shared data: refresh when coming back to the window
@@ -901,7 +1054,17 @@ class App(tk.Tk):
         tk.Label(tb, text="کنترل موجودی", font=self.F["title"], fg=P["brown"], bg=W).pack(anchor="e")
         self.db_lbl = tk.Label(tb, text="", font=self.F["small"], fg=P["muted"], bg=W)
         self.db_lbl.pack(anchor="e")
-        for txt, cmd in (("⚙  تنظیمات", self.open_settings), ("⏱  تاریخچه", lambda: HistoryWindow(self)),
+        sf = tk.Frame(tb, bg=W)
+        sf.pack(anchor="e", pady=(2, 0))
+        self.sync_dot = tk.Label(sf, text="●", font=(self.F["base"][0], 13), fg=P["muted"], bg=W, cursor="hand2")
+        self.sync_dot.pack(side="right")
+        self.sync_lbl = tk.Label(sf, text="", font=self.F["small"], fg=P["muted"], bg=W, cursor="hand2")
+        self.sync_lbl.pack(side="right", padx=(4, 10))
+        for w in (self.sync_dot, self.sync_lbl):
+            w.bind("<Button-1>", lambda e: SyncWindow(self))
+        ttk.Button(sf, text="⟳ همگام‌سازی", style="Small.TButton", command=self.sync_now).pack(side="right")
+        for txt, cmd in (("⚙  تنظیمات", self.open_settings), ("☷  گزارش فعالیت", lambda: ActivityWindow(self)),
+                         ("⏱  تاریخچه", lambda: HistoryWindow(self)),
                          ("#  تگ‌ها", lambda: TagsWindow(self)), ("☰  ساپلایرها", lambda: SuppliersWindow(self))):
             ttk.Button(inner, text=txt, command=cmd).pack(side="left", padx=(0, 8))
         tk.Frame(self, bg=P["copper"], height=2).pack(fill="x")
@@ -1028,9 +1191,7 @@ class App(tk.Tk):
         self.f_sup_cb.configure(values=sups)
         tags = ["همه", "بدون تگ"] + [r["name"] for r in self.db.q("SELECT name FROM tags ORDER BY name")]
         self.f_tag_cb.configure(values=tags)
-        self.db_lbl.configure(text="پوشه‌ی داده: %s   ·   %d کامپیوتر%s" % (
-            self.db.folder, len({os.path.basename(f) for f in journal_files(self.db.folder)}),
-            ("   ·   ⚠ بخشی از داده هنوز در حال همگام‌سازی است" if self.db.partial else "")))
+        self.db_lbl.configure(text="کاربر: %s   ·   پوشه‌ی داده: %s" % (self.db.user, self.db.folder))
         low = self.db.settings["low"]
         te = sum(r["edged"] or 0 for r in self.rows)
         to = sum(r["oil"] or 0 for r in self.rows)
@@ -1487,7 +1648,7 @@ class EdgeDialog(Dialog):
         if o > (self.p["oil"] or 0) + 1e-6 and not messagebox.askyesno(
                 self.title(), "این مقدار از موجودی اویل بیشتر است و اویل منفی می‌شود. ثبت شود؟", parent=self):
             return
-        with self.db.tx() as con:
+        with self.db.tx("ادج کردن %s: %s گرم اویل مصرف شد و %s گرم ادج‌شده اضافه شد" % (self.p["code"], fmt_g(o), fmt_g(o * (1 + k)))) as con:
             b = self.app.new_batch(con, "edge", 1, note=self.p["code"])
             self.app.move(con, b, "edge", self.p["code"], oil=-o, edged=o * (1 + k), note="نسبت الکل %s" % k)
         self.destroy()
@@ -1524,7 +1685,10 @@ class PurchaseDialog(Dialog):
             return
         price = num(self.price.var.get())
         dt = parse_jdate(self.date.var.get()) or now_iso()
-        with self.db.tx() as con:
+        what = "اویل" if self.kind.get() == "oil" else "عطر ادج‌شده"
+        with self.db.tx("خرید %s %s: %s گرم%s%s" % (what, self.p["code"], fmt_g(g),
+                                                    (" از " + self.sup.get().strip()) if self.sup.get().strip() else "",
+                                                    (" — قیمت " + fmt_money(price)) if price else "")) as con:
             sid = supplier_id(con, self.sup.get().strip())
             if sid and not self.p["supplier_id"]:
                 con.execute("UPDATE perfumes SET supplier_id=? WHERE code=?", (sid, self.p["code"]))
@@ -1584,7 +1748,9 @@ class AdjustDialog(Dialog):
         do, de = o - (self.p["oil"] or 0), e - (self.p["edged"] or 0)
         if abs(do) < 1e-9 and abs(de) < 1e-9:
             return self.destroy()
-        with self.db.tx() as con:
+        with self.db.tx("اصلاح موجودی %s: اویل از %s به %s، ادج‌شده از %s به %s (%s)" % (
+                self.p["code"], fmt_g(self.p["oil"] or 0), fmt_g(o), fmt_g(self.p["edged"] or 0), fmt_g(e),
+                self.note.var.get())) as con:
             b = self.app.new_batch(con, "adjust", 1, note=self.p["code"])
             self.app.move(con, b, "adjust", self.p["code"], oil=do, edged=de, note=self.note.var.get())
         self.destroy()
@@ -1735,7 +1901,7 @@ class PerfumeDialog(Dialog):
             return self.err("قیمت را وارد کنید.")
         dt = parse_jdate(self.np_date.get()) or now_iso()
         sid = None
-        with self.db.tx() as con:
+        with self.db.tx("قیمت جدید %s: %s" % (self.code, fmt_money(pr))) as con:
             sid = supplier_id(con, self.sup.get())
             con.execute("INSERT INTO prices(id, code, supplier_id, price, date, note) VALUES(?,?,?,?,?,?)",
                         (new_id(), self.code, sid, pr, dt, ""))
@@ -1746,7 +1912,7 @@ class PerfumeDialog(Dialog):
     def del_price(self):
         s = self.ptv.selection()
         if s and messagebox.askyesno(self.title(), "قیمت انتخاب‌شده حذف شود؟", parent=self):
-            with self.db.tx() as con:
+            with self.db.tx("حذف یک قیمت از %s" % self.code) as con:
                 con.execute("DELETE FROM prices WHERE id=?", (s[0],))
             self.load_prices()
             self.app.refresh()
@@ -1767,7 +1933,7 @@ class PerfumeDialog(Dialog):
                 if v is None or v < 0:
                     return self.err("مقدار «%s» درست نیست." % k)
                 vals[k] = v
-        with self.db.tx() as con:
+        with self.db.tx(("ویرایش عطر %s" if self.code else "عطر جدید %s") % code) as con:
             sid = supplier_id(con, self.sup.get()) if self.sup.get() else None
             if not self.code:
                 con.execute("INSERT INTO perfumes(code) VALUES(?)", (code,))
@@ -1810,6 +1976,8 @@ class SettingsDialog(Dialog):
                                                  "center"), hint)
         ttk.Separator(self.body).grid(row=self.r, column=0, columnspan=2, sticky="ew", pady=10)
         self.r += 1
+        self.uname = self.row("نام کاربر این کامپیوتر:", self.entry(self.app.db.user, 24),
+                              "در «گزارش فعالیت» کنار کارهای این کامپیوتر نوشته می‌شود")
         ttk.Label(self.body, text="پوشه‌ی داده — برای چند کامپیوتر: یک پوشه در Google Drive", style="Head.TLabel").grid(
             row=self.r, column=0, columnspan=2, sticky="e")
         self.r += 1
@@ -1834,7 +2002,15 @@ class SettingsDialog(Dialog):
             if v is None or v < 0:
                 return self.err("مقدار «%s» درست نیست." % k)
             d[k] = v
-        self.db.save_settings(d)
+        un = self.uname.var.get().strip()
+        if un and un != self.app.db.user:
+            self.app.local["user_name"] = un
+            save_local(self.app.local)
+            self.app.db.user = un
+        changed = {k: v for k, v in d.items() if str(self.db.settings.get(k)) != str(v) and
+                   not (isinstance(v, float) and num(self.db.settings.get(k)) == v)}
+        if changed:
+            self.db.save_settings(changed)
         self.destroy()
         self.app.refresh()
 
@@ -1856,7 +2032,7 @@ class SettingsDialog(Dialog):
             return
         cur = self.db.con
         try:
-            new = DB(d, self.db.pc)
+            new = DB(d, self.db.pc, self.db.user)
             new.snapshot_from(cur)
         except Exception as e:
             return self.err("انتقال ممکن نشد:\n%s" % e)
@@ -1961,7 +2137,7 @@ class ListEditor(tk.Toplevel):
         if d is None:
             return
         try:
-            with self.db.tx() as con:
+            with self.db.tx("%s %s «%s»" % ("ویرایش" if self.cur else "ساخت", self.KIND, d.get("name", ""))) as con:
                 if self.cur:
                     con.execute("UPDATE %s SET %s WHERE id=?" % (self.TABLE, ", ".join("%s=?" % k for k in d)),
                                 list(d.values()) + [self.cur])
@@ -1980,7 +2156,7 @@ class ListEditor(tk.Toplevel):
 
 
 class SuppliersWindow(ListEditor):
-    TABLE, TITLE = "suppliers", "ساپلایرها"
+    TABLE, TITLE, KIND = "suppliers", "ساپلایرها", "ساپلایر"
     FIELDS = (("name", "اسم:"), ("contact", "شخص رابط:"), ("phone", "تلفن:"), ("other", "تلگرام / ایمیل / سایت:"),
               ("address", "آدرس:"), ("lead_days", "زمان تحویل:"), ("min_order", "حداقل سفارش:"), ("notes", "توضیحات:"))
     LIST_COLS = (("n", "تعداد عطر", 80), ("phone", "تلفن", 120), ("name", "ساپلایر", 180))
@@ -1999,7 +2175,7 @@ class SuppliersWindow(ListEditor):
         if not messagebox.askyesno(self.TITLE, "ساپلایر حذف شود؟%s" % (
                 "\n(%d عطر بدون ساپلایر می‌شوند)" % n if n else ""), parent=self):
             return
-        with self.db.tx() as con:
+        with self.db.tx("حذف ساپلایر «%s»" % self.vars["name"].get()) as con:
             con.execute("UPDATE perfumes SET supplier_id=NULL WHERE supplier_id=?", (self.cur,))
             con.execute("DELETE FROM suppliers WHERE id=?", (self.cur,))
         self.reload()
@@ -2020,7 +2196,7 @@ class SuppliersWindow(ListEditor):
         if not codes:
             return messagebox.showinfo(self.TITLE, "در جدول اصلی چند عطر را انتخاب کنید (Ctrl یا Shift + کلیک).",
                                        parent=self)
-        with self.db.tx() as con:
+        with self.db.tx("ساپلایر «%s» برای %d عطر: %s" % (self.vars["name"].get(), len(codes), "، ".join(codes[:15]))) as con:
             con.executemany("UPDATE perfumes SET supplier_id=? WHERE code=?", [(self.cur, c) for c in codes])
         self.reload()
         self.app.refresh()
@@ -2028,7 +2204,7 @@ class SuppliersWindow(ListEditor):
 
 
 class TagsWindow(ListEditor):
-    TABLE, TITLE = "tags", "تگ‌ها"
+    TABLE, TITLE, KIND = "tags", "تگ‌ها", "تگ"
     FIELDS = (("name", "اسم تگ:"), ("multiplier", "ضریب سفارش:"), ("notes", "توضیح:"))
     LIST_COLS = (("n", "تعداد عطر", 70), ("rule", "قانون", 210), ("mult", "ضریب", 55), ("name", "تگ", 150))
 
@@ -2172,7 +2348,7 @@ class TagsWindow(ListEditor):
 
     def delete(self):
         if self.cur and messagebox.askyesno(self.TITLE, "تگ حذف شود؟ (از همه‌ی عطرها برداشته می‌شود)", parent=self):
-            with self.db.tx() as con:
+            with self.db.tx("حذف تگ «%s»" % self.vars["name"].get()) as con:
                 con.execute("DELETE FROM perfume_tags WHERE tag_id=?", (self.cur,))
                 con.execute("DELETE FROM tags WHERE id=?", (self.cur,))
             self.app.refresh()
@@ -2189,7 +2365,8 @@ class TagsWindow(ListEditor):
         codes = list(self.app.tv.selection())
         if not codes:
             return messagebox.showinfo(self.TITLE, "در جدول اصلی چند عطر را انتخاب کنید.", parent=self)
-        with self.db.tx() as con:
+        with self.db.tx("%s تگ «%s» %s %d عطر: %s" % ("افزودن" if add else "برداشتن", self.vars["name"].get(),
+                                                      "به" if add else "از", len(codes), "، ".join(codes[:15]))) as con:
             for c in codes:
                 if add:
                     con.execute("INSERT OR IGNORE INTO perfume_tags(code, tag_id) VALUES(?,?)", (c, self.cur))
@@ -2197,6 +2374,154 @@ class TagsWindow(ListEditor):
                     con.execute("DELETE FROM perfume_tags WHERE code=? AND tag_id=?", (c, self.cur))
         self.app.refresh()
         self.reload()
+
+
+# --------------------------------------------------------------------------- sync status / activity log
+class SyncWindow(tk.Toplevel):
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("وضعیت همگام‌سازی")
+        self.configure(bg=P["app"])
+        self.transient(app)
+        m = ttk.Frame(self, padding=14, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        self.head = tk.Label(m, text="", bg=P["app"], font=app.F["head"], justify="right", anchor="e")
+        self.head.pack(fill="x")
+        self.info = tk.Label(m, text="", bg=P["app"], fg=P["muted"], font=app.F["small"], justify="right", anchor="e")
+        self.info.pack(fill="x", pady=(2, 8))
+        card = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        card.pack(fill="both", expand=True)
+        self.tv = ttk.Treeview(card, columns=("n", "last", "who", "user"), show="headings", height=8)
+        for c, h, w in (("user", "کاربر", 160), ("who", "کامپیوتر", 160), ("last", "آخرین کار ثبت‌شده", 160),
+                        ("n", "تعداد ثبت", 90)):
+            self.tv.heading(c, text=h)
+            self.tv.column(c, width=w, anchor="e" if c in ("user", "who") else "center")
+        self.tv.pack(fill="both", expand=True, padx=6, pady=6)
+        self.tv.tag_configure("me", background=P["cream2"])
+        bar = ttk.Frame(m, style="App.TFrame")
+        bar.pack(fill="x", pady=(10, 0))
+        ttk.Button(bar, text="⟳ همگام‌سازی", style="Accent.TButton", command=self.sync).pack(side="right")
+        ttk.Button(bar, text="گزارش فعالیت", command=lambda: ActivityWindow(app)).pack(side="right", padx=8)
+        ttk.Button(bar, text="بستن", command=self.destroy).pack(side="left")
+        tk.Label(m, text="هر کامپیوتر کارهایش را در فایل خودش داخل پوشه‌ی Google Drive می‌نویسد. «آخرین کار ثبت‌شده»\n"
+                         "یعنی آخرین تغییری که از آن کامپیوتر به این کامپیوتر رسیده است. اگر روی کامپیوتر دیگری کاری\n"
+                         "کرده‌اید و اینجا نیامده، روی آن کامپیوتر Google Drive را چک کنید (باید باز و وصل باشد).",
+                 bg=P["app"], fg=P["muted"], font=app.F["small"], justify="right").pack(anchor="e", pady=(10, 0))
+        self.fill()
+        self.geometry("+%d+%d" % (app.winfo_rootx() + 200, app.winfo_rooty() + 90))
+
+    def sync(self):
+        self.app.sync_now()
+        self.fill()
+
+    def fill(self):
+        st = getattr(self.app, "sync_state", None) or sync_state(self.app.db)
+        self.head.configure(text="● " + st["status"], fg=st["color"])
+        app_txt = {True: "باز است", False: "باز نیست", None: "نامشخص"}[st["app"]]
+        self.info.configure(text="پوشه: %s\nدر Google Drive: %s   ·   برنامه‌ی Google Drive: %s   ·   آخرین بررسی: %s" % (
+            self.app.db.folder, "بله" if st["drive"] else "خیر", app_txt if st["drive"] else "—", st["checked"]))
+        self.tv.delete(*self.tv.get_children())
+        for c in computers(self.app.db):
+            me = c["pc"] == self.app.db.pc
+            self.tv.insert("", "end", tags=("me",) if me else (), values=(
+                c["n"], jdate(c["ts"], True) if c["ts"] else "—", (c["who"] or c["pc"]) + ("  (این کامپیوتر)" if me else ""),
+                (self.app.db.user if me else c["user"]) or "—"))
+
+
+class ActivityWindow(tk.Toplevel):
+    """everything every computer has done (from all journals in the shared folder)"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("گزارش فعالیت کاربران")
+        self.configure(bg=P["app"])
+        self.transient(app)
+        m = ttk.Frame(self, padding=14, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        fb = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        fb.pack(fill="x")
+        fi = ttk.Frame(fb, padding=(10, 8))
+        fi.pack(fill="x")
+        ttk.Label(fi, text="کاربر:").pack(side="right")
+        self.f_user = tk.StringVar(value="همه")
+        self.cb_user = ttk.Combobox(fi, textvariable=self.f_user, state="readonly", width=18, justify="right")
+        self.cb_user.pack(side="right", padx=(4, 14))
+        self.cb_user.bind("<<ComboboxSelected>>", lambda e: self.fill())
+        ttk.Label(fi, text="جستجو:").pack(side="right")
+        self.f_text = tk.StringVar()
+        e = ttk.Entry(fi, textvariable=self.f_text, width=26, justify="right")
+        e.pack(side="right", padx=(4, 14))
+        e.bind("<KeyRelease>", lambda ev: self.fill())
+        ttk.Label(fi, text="از تاریخ:").pack(side="right")
+        self.f_from = tk.StringVar()
+        e2 = ttk.Entry(fi, textvariable=self.f_from, width=11, justify="center")
+        e2.pack(side="right", padx=(4, 14))
+        e2.bind("<KeyRelease>", lambda ev: self.fill())
+        ttk.Button(fi, text="خروجی اکسل", command=self.export).pack(side="left")
+        ttk.Button(fi, text="⟳", width=3, command=self.sync).pack(side="left", padx=6)
+        card = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        card.pack(fill="both", expand=True, pady=(10, 0))
+        self.tv = ttk.Treeview(card, columns=("desc", "who", "user", "ts"), show="headings", height=20)
+        for c, h, w in (("ts", "زمان", 130), ("user", "کاربر", 120), ("who", "کامپیوتر", 120), ("desc", "کار انجام‌شده", 620)):
+            self.tv.heading(c, text=h)
+            self.tv.column(c, width=w, anchor="e" if c in ("desc", "user", "who") else "center", stretch=c == "desc")
+        sb = ttk.Scrollbar(card, orient="vertical", command=self.tv.yview)
+        self.tv.configure(yscrollcommand=sb.set)
+        sb.pack(side="left", fill="y")
+        self.tv.pack(fill="both", expand=True, padx=6, pady=6)
+        self.count = ttk.Label(m, text="", style="App.TLabel")
+        self.count.pack(anchor="e", pady=(6, 0))
+        self.fill()
+        self.geometry("1080x660+%d+%d" % (app.winfo_rootx() + 60, app.winfo_rooty() + 40))
+
+    def sync(self):
+        self.app.sync_now()
+        self.fill()
+
+    def entries(self):
+        users = sorted({e["user"] for e in self.app.db.log if e["user"]})
+        self.cb_user.configure(values=["همه"] + users)
+        u, t = self.f_user.get(), L.norm_search(self.f_text.get()) if self.f_text.get().strip() else ""
+        since = parse_jdate(self.f_from.get()) if self.f_from.get().strip() else None
+        out = []
+        for e in reversed(self.app.db.log):
+            if u != "همه" and e["user"] != u:
+                continue
+            if since and e["ts"][:10] < since[:10]:
+                continue
+            if t and t not in L.norm_search("%s %s %s" % (e["desc"], e["user"], e["who"])):
+                continue
+            out.append(e)
+        return out
+
+    def fill(self):
+        self.tv.delete(*self.tv.get_children())
+        rows = self.entries()
+        for e in rows[:3000]:
+            self.tv.insert("", "end", values=(e["desc"], e["who"], e["user"], jdate(e["ts"], True)))
+        self.count.configure(text="%d مورد%s" % (len(rows), "  (۳۰۰۰ مورد آخر نمایش داده شده)" if len(rows) > 3000 else ""))
+
+    def export(self):
+        p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                         initialfile="گزارش-فعالیت-%s.xlsx" % today_j().replace("/", "-"),
+                                         filetypes=[("Excel", "*.xlsx")])
+        if not p:
+            return
+        import openpyxl
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "گزارش فعالیت"
+        ws.append(["زمان", "کاربر", "کامپیوتر", "کار انجام‌شده"])
+        for e in self.entries():
+            ws.append([jdate(e["ts"], True), e["user"], e["who"], e["desc"]])
+        _xl_style(ws, 1, 4, [18, 18, 18, 100])
+        try:
+            wb.save(p)
+        except Exception as ex:
+            return messagebox.showerror(self.title(), str(ex), parent=self)
+        L.open_path(p)
 
 
 # --------------------------------------------------------------------------- history
@@ -2265,7 +2590,8 @@ class HistoryWindow(tk.Toplevel):
         if not messagebox.askyesno(self.title(), "«%s» (%s) لغو شود؟\nموجودی همه‌ی عطرهای آن برمی‌گردد." % (
                 KIND_NAMES.get(b["kind"], b["kind"]), jdate(b["ts"], True)), parent=self):
             return
-        with self.db.tx() as con:
+        with self.db.tx("لغو ثبت «%s» (%s) %s" % (KIND_NAMES.get(b["kind"], b["kind"]), jdate(b["ts"], True),
+                                                  b["file_name"] or b["note"] or "")) as con:
             for m in con.execute("SELECT * FROM movements WHERE batch=?", (b["id"],)).fetchall():
                 con.execute("UPDATE perfumes SET oil=COALESCE(oil,0)-?, edged=COALESCE(edged,0)-? WHERE code=?",
                             (m["oil"] or 0, m["edged"] or 0, m["code"]))
@@ -2400,7 +2726,9 @@ class SalesImportWindow(tk.Toplevel):
         if any(f["dup"] for f in self.files) and not messagebox.askyesno(
                 self.title(), "بعضی از این فایل‌ها قبلاً ثبت شده‌اند. دوباره کم شود؟", parent=self):
             return
-        with self.db.tx() as con:
+        with self.db.tx("ثبت فروش: %s — %d ردیف، %s گرم" % (
+                "، ".join(os.path.basename(f["path"]) for f in self.files), len(rows),
+                fmt_g(sum(r["grams"] for _, r in rows)))) as con:
             for f in self.files:
                 fr = [r for r in f["rows"] if r["include"]]
                 if not fr:
@@ -2549,7 +2877,7 @@ class StockImportWindow(tk.Toplevel):
         if not self.items:
             self.destroy()
             return messagebox.showinfo(APP_TITLE, "تغییری در فایل نسبت به برنامه نبود.")
-        with self.db.tx() as con:
+        with self.db.tx("ورود اکسل موجودی: %s — %d ردیف" % (os.path.basename(self.path), len(self.items))) as con:
             b = self.app.new_batch(con, "import", len(self.items), os.path.basename(self.path), file_hash(self.path))
             for it in self.items:
                 code = it["code"]
