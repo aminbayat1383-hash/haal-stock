@@ -22,7 +22,7 @@ from tkinter import ttk, filedialog, messagebox
 
 APP_NAME = "HaalLabelPrinter"
 APP_TITLE = "چاپ لیبل عطر حال"
-VERSION = "1.0"
+VERSION = "1.1"
 IS_WIN = sys.platform.startswith("win")
 NO_WINDOW = 0x08000000 if IS_WIN else 0  # CREATE_NO_WINDOW
 
@@ -98,6 +98,8 @@ DEFAULT_CONFIG = {
     "custom_dir": "",            # where custom-name labels are saved
     "custom_seal_kind": "SEAL2", # SEAL2 = landscape seal, SEAL = 10/30/50 strip, SEALC = classic
     "perfume_info": {},          # notes/family the user edited for custom labels: code -> dict
+    "stock_inbox": "",           # sales folder of the stock app (HaalStock); "" = find it automatically
+    "send_to_stock": True,       # after a group print, put the order PDF there so stock is deducted
 }
 TYPE_FIELDS = {"id": "", "name": "", "folder": "", "printer": "", "scale": "fit",
                "orientation": "", "rotation": 0, "extra": "", "shortcut": "", "needs_seal": False}
@@ -1918,6 +1920,48 @@ class App(tk.Tk):
 
 
 # =========================================================================== settings
+def stock_inbox_path(cfg):
+    """sales folder of the stock app: from settings, or from HaalStock's own config on this computer"""
+    p = (cfg.get("stock_inbox") or "").strip()
+    if p:
+        return p
+    try:
+        base = os.environ.get("APPDATA") if IS_WIN else (
+            os.path.join(os.path.expanduser("~"), "Library", "Application Support") if sys.platform == "darwin"
+            else os.path.join(os.path.expanduser("~"), ".config"))
+        with open(os.path.join(base, "HaalStock", "local.json"), "r", encoding="utf-8") as f:
+            d = json.load(f).get("data_dir")
+        if d and os.path.isdir(d):
+            return os.path.join(d, "فروش-ورودی")
+    except Exception:
+        pass
+    return ""
+
+
+def send_to_stock(cfg, paths):
+    """copy printed order PDFs to the stock app's sales folder; returns the folder or "" """
+    if not cfg.get("send_to_stock", True):
+        return ""
+    d = stock_inbox_path(cfg)
+    if not d:
+        return ""
+    try:
+        os.makedirs(d, exist_ok=True)
+        for p in paths:
+            dst = os.path.join(d, os.path.basename(p))
+            if os.path.exists(dst) and os.path.getsize(dst) == os.path.getsize(p):
+                continue
+            if os.path.exists(dst):
+                stem, ext = os.path.splitext(dst)
+                dst = "%s-%s%s" % (stem, datetime.datetime.now().strftime("%H%M%S"), ext)
+            with open(p, "rb") as fi, open(dst + ".part", "wb") as fo:
+                shutil.copyfileobj(fi, fo)
+            os.replace(dst + ".part", dst)
+        return d
+    except Exception:
+        return ""
+
+
 class SettingsWindow(tk.Toplevel):
     def __init__(self, app, tab=0, work=None):
         super().__init__(app)
@@ -2364,6 +2408,20 @@ class SettingsWindow(tk.Toplevel):
             r += 1
         ttk.Separator(f).grid(row=r, column=0, columnspan=3, sticky="ew", pady=12)
         r += 1
+        ttk.Label(f, text="پوشه‌ی فروش برنامه‌ی موجودی:", style="Head.TLabel").grid(row=r, column=2, sticky="e", pady=6)
+        self.inbox_var = tk.StringVar(value=self.work.get("stock_inbox", ""))
+        ttk.Entry(f, textvariable=self.inbox_var).grid(row=r, column=1, sticky="ew", padx=6)
+        ttk.Button(f, text="انتخاب…", command=lambda: self.inbox_var.set(
+            filedialog.askdirectory(parent=self) or self.inbox_var.get())).grid(row=r, column=0, sticky="w")
+        r += 1
+        self.send_var = tk.BooleanVar(value=self.work.get("send_to_stock", True))
+        auto = stock_inbox_path(dict(self.work, stock_inbox=""))
+        ttk.Checkbutton(f, text="بعد از چاپ گروهی، فایل سفارش برای کم شدن از موجودی به برنامه‌ی موجودی فرستاده شود"
+                        + (("  (خالی = خودکار: %s)" % auto) if auto else ""), variable=self.send_var).grid(
+            row=r, column=1, columnspan=2, sticky="e", pady=2)
+        r += 1
+        ttk.Separator(f).grid(row=r, column=0, columnspan=3, sticky="ew", pady=12)
+        r += 1
         bf = ttk.Frame(f)
         bf.grid(row=r, column=0, columnspan=3, sticky="e")
         ttk.Button(bf, text="پشتیبان‌گیری از تنظیمات…", command=self.export_cfg).pack(side="right", padx=3)
@@ -2382,6 +2440,8 @@ class SettingsWindow(tk.Toplevel):
         self.work["dry_run"] = bool(self.dry_var.get())
         self.work["clear_after_print"] = bool(self.clear_var.get())
         self.work["confirm_before_print"] = bool(self.confirm_var.get())
+        self.work["stock_inbox"] = self.inbox_var.get().strip()
+        self.work["send_to_stock"] = bool(self.send_var.get())
 
     def _check_sumatra(self):
         tmp = dict(self.work)
@@ -4310,7 +4370,16 @@ class BatchWindow(tk.Toplevel):
                 elif m[0] == "done":
                     self.printing = False
                     self.print_btn.state(["!disabled"])
-                    ReportWindow(self, self.build_report())
+                    rep = ReportWindow(self, self.build_report())
+                    if any(j.status == "ok" for j in self.jobs) and getattr(self, "sources", None):
+                        d = send_to_stock(self.app.cfg, self.sources)
+                        if d:
+                            try:
+                                ttk.Label(rep, text="✓ فایل سفارش برای کم شدن از موجودی به برنامه‌ی موجودی فرستاده شد "
+                                                    "(در برنامه‌ی موجودی «ثبت فروش» را بزنید).",
+                                          foreground=COL_OK).pack(anchor="e", padx=14, pady=(0, 10))
+                            except Exception:
+                                pass
         except queue.Empty:
             pass
         try:
