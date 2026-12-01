@@ -25,7 +25,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "2.0"
+VERSION = "2.1"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -224,9 +224,10 @@ CREATE TABLE IF NOT EXISTS perfume_tags(code TEXT, tag_id TEXT, PRIMARY KEY(code
 CREATE TABLE IF NOT EXISTS prices(id TEXT PRIMARY KEY, code TEXT, supplier_id TEXT,
     price REAL, date TEXT, note TEXT);
 CREATE TABLE IF NOT EXISTS batches(id TEXT PRIMARY KEY, ts TEXT, kind TEXT, file_name TEXT, file_hash TEXT,
-    rows INTEGER, undone INTEGER DEFAULT 0, note TEXT, computer TEXT);
+    rows INTEGER, undone INTEGER DEFAULT 0, note TEXT, computer TEXT, content_sig TEXT, sale_from TEXT, sale_to TEXT);
 CREATE TABLE IF NOT EXISTS movements(id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, batch TEXT, kind TEXT,
-    code TEXT, oil REAL DEFAULT 0, edged REAL DEFAULT 0, qty INTEGER, volume TEXT, ref TEXT, note TEXT);
+    code TEXT, oil REAL DEFAULT 0, edged REAL DEFAULT 0, qty REAL, volume TEXT, ref TEXT, note TEXT,
+    undone INTEGER DEFAULT 0, sale_key TEXT, channel TEXT);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS materials(id TEXT PRIMARY KEY, name TEXT UNIQUE, unit TEXT DEFAULT 'عدد', stock REAL DEFAULT 0,
     low REAL, supplier_id TEXT, notes TEXT, is_alcohol INTEGER DEFAULT 0, active INTEGER DEFAULT 1,
@@ -238,8 +239,11 @@ CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY, ts TEXT, supplier_id TEXT
 CREATE TABLE IF NOT EXISTS order_lines(id TEXT PRIMARY KEY, order_id TEXT, item TEXT, qty REAL, price REAL,
     received REAL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ix_matmove_batch ON mat_moves(batch);
+CREATE TABLE IF NOT EXISTS skipped_rows(id INTEGER PRIMARY KEY AUTOINCREMENT, batch TEXT, file TEXT, line INTEGER,
+    code TEXT, volume TEXT, qty REAL, reason TEXT, name TEXT);
 CREATE INDEX IF NOT EXISTS ix_mov_batch ON movements(batch);
 CREATE INDEX IF NOT EXISTS ix_mov_code ON movements(code);
+CREATE INDEX IF NOT EXISTS ix_mov_key ON movements(sale_key);
 CREATE INDEX IF NOT EXISTS ix_price_code ON prices(code);
 """
 
@@ -262,12 +266,13 @@ DEFAULT_SETTINGS = {
     "edge_trigger": 100.0,   # suggest edging when edged stock is below this (g) and oil exists
     "edge_target": 250.0,    # ... up to this much edged stock (g)
     "keep_backups": 30.0,
+    "manual_channels": "هدیه، نمایشگاه، همکار، اینستاگرام، تلفنی، سایر",
 }
 
 KIND_NAMES = {"sale_site": "فروش سایت", "sale_shop": "فروش حضوری", "return": "برگشت از فروش",
               "edge": "ادج کردن", "purchase": "خرید اویل", "adjust": "اصلاح موجودی", "import": "ورود اکسل",
               "edged_in": "ورود عطر ادج‌شده", "receive": "ورود کالا", "count": "انبارگردانی",
-              "edge_plan": "ادج گروهی", "material": "مواد اولیه"}
+              "edge_plan": "ادج گروهی", "material": "مواد اولیه", "sale_manual": "فروش دستی"}
 
 
 def _log_entry(r):
@@ -297,7 +302,7 @@ def new_id():
 
 
 TABLES = ("settings", "suppliers", "tags", "perfumes", "perfume_tags", "prices", "batches", "movements",
-          "materials", "mat_moves", "orders", "order_lines")
+          "materials", "mat_moves", "orders", "order_lines", "skipped_rows")
 
 
 def journal_files(folder):
@@ -590,7 +595,7 @@ def sales_stats(db):
     n = max(7.0, float(db.settings.get("velocity_days") or 60))
     since = (datetime.datetime.now() - datetime.timedelta(days=n)).strftime("%Y-%m-%d %H:%M:%S")
     first = db.one("SELECT MIN(m.ts) t FROM movements m JOIN batches b ON b.id=m.batch "
-                   "WHERE b.undone=0 AND m.kind IN ('sale_site','sale_shop')")
+                   "WHERE b.undone=0 AND COALESCE(m.undone,0)=0 AND m.kind IN ('sale_site','sale_shop','sale_manual')")
     span = n
     if first and first["t"]:
         try:
@@ -601,7 +606,8 @@ def sales_stats(db):
     grams, bottles = {}, {}
     for r in db.q("SELECT m.code, SUM(-m.edged) g, SUM(CASE WHEN m.kind='return' THEN -m.qty ELSE m.qty END) q "
                   "FROM movements m JOIN batches b ON b.id=m.batch WHERE b.undone=0 "
-                  "AND m.kind IN ('sale_site','sale_shop','return') AND m.ts >= ? GROUP BY m.code", (since,)):
+                  "AND COALESCE(m.undone,0)=0 AND m.kind IN ('sale_site','sale_shop','sale_manual','return') "
+                  "AND m.ts >= ? GROUP BY m.code", (since,)):
         grams[r["code"]] = r["g"] or 0
         bottles[r["code"]] = r["q"] or 0
     return grams, bottles, span, first is not None and first["t"] is not None
@@ -767,49 +773,82 @@ def col(hmap, *names):
     return None
 
 
+def _sale_type(typ):
+    """+1 sale, -1 return, 0 not a stock movement (pro-forma, order, cancelled …)"""
+    t = (typ or "").replace("‌", " ").strip()
+    if not t:
+        return 1
+    if any(w in t for w in ("پیش", "سفارش", "لغو", "ابطال", "باطل", "حذف", "پیشنهاد")):
+        return 0
+    if "برگشت" in t or "مرجوع" in t:
+        return -1
+    if "فروش" in t or "فاکتور" in t:
+        return 1
+    return 0
+
+
 def parse_shop_sales(path):
-    """Shop (حضوری) export: rows with type, code like '541-50', quantity."""
+    """Shop (حضوری) export: rows with type, invoice number, code like '541-50', quantity, Jalali date."""
     rows = read_table(path)
     hi, h = find_header(rows, ["کد", "تعداد"])
     if hi is None:
         raise ValueError("ستون‌های «کد» و «تعداد» در فایل پیدا نشد.")
     c_code, c_qty = col(h, "کد"), col(h, "تعداد")
     c_type, c_name, c_date, c_no = col(h, "نوع"), col(h, "کالا"), col(h, "تاریخ"), col(h, "شماره")
-    out = []
+    c_id, c_cust, c_state = col(h, "شناسه"), col(h, "مشتری"), col(h, "وضعیت")
+    out, seen = [], {}
     for i, r in enumerate(rows[hi + 1:], start=hi + 2):
         if not r or c_code is None or c_code >= len(r):
             continue
-        raw = str(r[c_code] or "").strip()
+        g = lambda c: (r[c] if c is not None and c < len(r) else None)
+        raw = str(g(c_code) or "").strip()
         if not raw:
             continue
-        typ = str(r[c_type] or "").strip() if c_type is not None else "فروش"
-        qty = num(r[c_qty], 1) if c_qty is not None else 1
+        typ = str(g(c_type) or "").strip() if c_type is not None else "فروش"
+        state = str(g(c_state) or "").strip()
+        qty = num(g(c_qty), None) if c_qty is not None else 1.0
         code, vol = raw, None
         m = re.match(r"^\s*([0-9۰-۹A-Za-z]+)\s*[-_/]\s*([0-9۰-۹]+)\s*$", raw)
         if m:
             code, vol = clean_code(m.group(1)), int(m.group(2).translate(_DIGITS))
         else:
             code = clean_code(raw)
-        name = str(r[c_name] or "") if c_name is not None else ""
+        name = str(g(c_name) or "")
+        name_vol = None
+        mv = re.search(r"([0-9۰-۹]+)\s*(?:میلی|میل|ml)", name.translate(_DIGITS), re.I)
+        if mv:
+            name_vol = int(mv.group(1))
         if vol is None:
-            mv = re.search(r"([0-9۰-۹]+)\s*میل", name)
-            vol = int(mv.group(1).translate(_DIGITS)) if mv else None
-        body = "بادی" in name or "body" in name.lower()
-        sign = -1 if "برگشت" in typ or "مرجوع" in typ else (1 if ("فروش" in typ or not typ) else 0)
-        out.append(dict(line=i, code=code, volume=vol, qty=int(qty or 1), body=body, sign=sign, kind_text=typ,
-                        name=name, ref=str(r[c_no] or "") if c_no is not None else "",
-                        date=str(r[c_date] or "") if c_date is not None else ""))
+            vol = name_vol
+        body = "بادی" in name or "body" in name.lower() or "اسپلش" in name
+        sign = _sale_type(typ)
+        if state and any(w in state for w in ("لغو", "ابطال", "باطل", "حذف")):
+            sign = 0
+        date_iso = parse_jdate(str(g(c_date) or "")) if c_date is not None else None
+        inv = str(g(c_no) or "").strip()
+        base = "shop|%s|%s|%s|%s|%s|%s" % (str(g(c_id) or "").strip(), inv, raw, qty, (date_iso or "")[:10], sign)
+        seen[base] = seen.get(base, 0) + 1
+        out.append(dict(line=i, code=code, raw=raw, volume=vol, name_vol=name_vol, qty=qty, body=body, sign=sign,
+                        kind_text=typ + ((" / " + state) if state else ""), name=name, ref=inv,
+                        customer=str(g(c_cust) or "").strip(), date=date_iso, key="%s#%d" % (base, seen[base])))
     return out
 
 
 def parse_site_sales(path):
-    items, _ = L.parse_order_pdf(path)
+    items, n = L.parse_order_pdf(path)
     out = []
     for i, it in enumerate(items, 1):
-        out.append(dict(line=it.get("row", i), code=clean_code(it["code"]), volume=it.get("volume"),
-                        qty=int(it.get("qty") or 1), body=bool(it.get("body")), sign=1, kind_text="فروش سایت",
-                        name=it.get("english") or it.get("text", "")[:60], ref="", date=""))
-    return out
+        out.append(dict(line=it.get("row", i), code=clean_code(it["code"]), raw=str(it["code"]), volume=it.get("volume"),
+                        name_vol=None, qty=float(it.get("qty") or 1), body=bool(it.get("body")), sign=1,
+                        kind_text="فروش سایت", name=it.get("english") or it.get("text", "")[:60], ref="", customer="",
+                        date=None, key=None))
+    return out, n
+
+
+def content_sig(rows):
+    """order-independent fingerprint of a sales file's content (for files without invoice numbers)"""
+    items = sorted("%s|%s|%s|%s" % (r["code"], r["volume"], r["qty"], int(bool(r["body"]))) for r in rows)
+    return hashlib.sha1("\n".join(items).encode("utf-8")).hexdigest()
 
 
 # --------------------------------------------------------------------------- Google Drive sync status
@@ -1304,6 +1343,7 @@ class App(tk.Tk):
         self.act = act = ttk.Frame(self, padding=(16, 10, 16, 0), style="App.TFrame")
         act.pack(fill="x")
         ttk.Button(act, text="⬇  ثبت فروش روزانه", style="Accent.TButton", command=self.import_sales).pack(side="right")
+        ttk.Button(act, text="فروش دستی", command=lambda: ManualSaleWindow(self)).pack(side="right", padx=(8, 0))
         ttk.Button(act, text="ورود کالا (اویل و مواد)", command=lambda: ReceiveWindow(self)).pack(side="right", padx=8)
         ttk.Button(act, text="پیشنهاد ادج", command=lambda: EdgePlanWindow(self)).pack(side="right")
         ttk.Button(act, text="سفارش‌های خرید", command=lambda: OrdersWindow(self)).pack(side="right", padx=8)
@@ -1506,6 +1546,9 @@ class App(tk.Tk):
         if low_m:
             items.append(("📦 %d قلم از مواد اولیه کم است: %s" % (len(low_m), "، ".join(m["name"] for m in low_m[:4])),
                           "مواد اولیه", lambda: MaterialsWindow(self)))
+        dups = duplicate_sales(self.db)
+        if dups:
+            items.insert(0, ("⚠ %d ردیف فروش دو بار ثبت شده" % len(dups), "رفع", lambda: fix_duplicates(self)))
         new_files = inbox_new_files(self)
         if new_files:
             items.append(("🗂 %d فایل فروش جدید در پوشه‌ی فروش" % len(new_files), "ثبت فروش",
@@ -1663,12 +1706,13 @@ class App(tk.Tk):
                     (bid, now_iso(), kind, file_name, fhash, rows, note, computer_name()))
         return bid
 
-    def move(self, con, batch, kind, code, oil=0.0, edged=0.0, qty=None, volume="", ref="", note=""):
+    def move(self, con, batch, kind, code, oil=0.0, edged=0.0, qty=None, volume="", ref="", note="",
+             ts=None, sale_key=None, channel=None):
         con.execute("UPDATE perfumes SET oil = COALESCE(oil,0) + ?, edged = COALESCE(edged,0) + ? WHERE code=?",
                     (oil, edged, code))
-        con.execute("INSERT INTO movements(ts, batch, kind, code, oil, edged, qty, volume, ref, note) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?)", (now_iso(), batch, kind, code, oil, edged, qty, str(volume or ""),
-                                                   ref, note))
+        con.execute("INSERT INTO movements(ts, batch, kind, code, oil, edged, qty, volume, ref, note, sale_key, channel) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (ts or now_iso(), batch, kind, code, oil, edged, qty,
+                                                         str(volume or ""), ref, note, sale_key, channel))
 
     def do_edge(self):
         r = self.selected()
@@ -2366,6 +2410,10 @@ class SettingsDialog(Dialog):
         field("edge_target", "ادج تا رسیدن به (گرم):")
         field("low", "حد «موجودی کم» برای تگ‌ها و فیلترها (گرم):")
         field("price_unit", "واحد قیمت:", None, 18)
+        field("manual_channels", "کانال‌های فروش دستی:", "با «،» جدا کنید؛ مثلاً هدیه، نمایشگاه، همکار", 40)
+        ttk.Button(self.body, text="کدهای یادگرفته‌شده و نادیده‌ها در ثبت فروش…",
+                   command=lambda: CodeMapWindow(self.app)).grid(row=self.r, column=0, sticky="e", pady=(8, 0))
+        self.r += 1
         tab("این کامپیوتر و Google Drive")
         self.uname = self.row("نام کاربر این کامپیوتر:", self.entry(self.app.db.user, 24),
                               "در «گزارش فعالیت» کنار کارهای این کامپیوتر نوشته می‌شود")
@@ -2390,7 +2438,7 @@ class SettingsDialog(Dialog):
     def ok(self):
         d = {}
         for k, e in self.f.items():
-            if k == "price_unit":
+            if k in ("price_unit", "manual_channels"):
                 d[k] = e.var.get().strip() or DEFAULT_SETTINGS[k]
                 continue
             v = num(e.var.get())
@@ -2946,6 +2994,9 @@ class HistoryWindow(tk.Toplevel):
         bar = ttk.Frame(m, style="App.TFrame")
         bar.pack(fill="x", pady=8)
         ttk.Button(bar, text="لغو این ثبت (برگرداندن موجودی)", command=self.undo).pack(side="right")
+        ttk.Button(bar, text="لغو فقط ردیف انتخاب‌شده (جدول پایین)", command=self.undo_row).pack(side="left")
+        ttk.Button(bar, text="خلاصه / چاپ این ثبت", command=lambda: self.btv.selection() and
+                   SaleSummaryWindow(self.app, [self.btv.selection()[0]], "جزئیات ثبت")).pack(side="left", padx=8)
         ttk.Label(bar, text="با لغو، همه‌ی تغییرات موجودی آن ثبت برعکس می‌شود.", style="App.TLabel",
                   foreground=P["muted"]).pack(side="right", padx=10)
         bot = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
@@ -2973,15 +3024,28 @@ class HistoryWindow(tk.Toplevel):
             return
         names = {r["code"]: ("%s %s" % (r["brand"] or "", r["name"] or "")).strip()
                  for r in self.db.q("SELECT code, brand, name FROM perfumes")}
+        self.mtv.tag_configure("undone", foreground="#A89E94")
+        self.mtv.tag_configure("skip", foreground=P["err"])
         for m in self.db.q("SELECT * FROM movements WHERE batch=? ORDER BY id", (s[0],)):
-            self.mtv.insert("", "end", values=(m["note"] or m["ref"] or "", fmt_g(m["edged"]) if m["edged"] else "",
-                                               fmt_g(m["oil"]) if m["oil"] else "",
-                                               ("%s × %s" % (m["qty"], m["volume"])) if m["qty"] else "",
-                                               names.get(m["code"], ""), m["code"]))
+            self.mtv.insert("", "end", iid="m%d" % m["id"], tags=("undone",) if m["undone"] else (), values=(
+                ("(لغو شده) " if m["undone"] else "") + (m["note"] or m["ref"] or ""),
+                fmt_g(m["edged"]) if m["edged"] else "", fmt_g(m["oil"]) if m["oil"] else "",
+                ("%s × %s" % (fmt_g(m["qty"]), m["volume"])) if m["qty"] else "", names.get(m["code"], ""), m["code"]))
+        for k in self.db.q("SELECT * FROM skipped_rows WHERE batch=? ORDER BY id", (s[0],)):
+            self.mtv.insert("", "end", tags=("skip",), values=("ثبت نشد: %s" % (k["reason"] or ""), "", "",
+                                                               ("%s × %s" % (fmt_g(k["qty"]), k["volume"])) if k["qty"] else "",
+                                                               (k["name"] or "")[:60], k["code"] or ""))
         mats = {r["id"]: (r["name"], r["unit"] or "") for r in self.db.q("SELECT id, name, unit FROM materials")}
         for m in self.db.q("SELECT * FROM mat_moves WHERE batch=? ORDER BY id", (s[0],)):
             nm, un = mats.get(m["mat_id"], ("?", ""))
             self.mtv.insert("", "end", values=(m["note"] or "", "", "", "%s %s" % (fmt_g(m["qty"]), un), "ماده: " + nm, ""))
+
+    def undo_row(self):
+        s = self.mtv.selection()
+        if not s or not s[0].startswith("m"):
+            return messagebox.showinfo(self.title(), "یک ردیف از جدول پایین را انتخاب کنید.", parent=self)
+        if undo_movement(self.app, int(s[0][1:])):
+            self.show_moves()
 
     def undo(self):
         s = self.btv.selection()
@@ -2995,7 +3059,7 @@ class HistoryWindow(tk.Toplevel):
             return
         with self.db.tx("لغو ثبت «%s» (%s) %s" % (KIND_NAMES.get(b["kind"], b["kind"]), jdate(b["ts"], True),
                                                   b["file_name"] or b["note"] or "")) as con:
-            for m in con.execute("SELECT * FROM movements WHERE batch=?", (b["id"],)).fetchall():
+            for m in con.execute("SELECT * FROM movements WHERE batch=? AND COALESCE(undone,0)=0", (b["id"],)).fetchall():
                 con.execute("UPDATE perfumes SET oil=COALESCE(oil,0)-?, edged=COALESCE(edged,0)-? WHERE code=?",
                             (m["oil"] or 0, m["edged"] or 0, m["code"]))
             for mm in con.execute("SELECT * FROM mat_moves WHERE batch=?", (b["id"],)).fetchall():
@@ -3011,190 +3075,779 @@ class HistoryWindow(tk.Toplevel):
         self.app.refresh()
 
 
-# --------------------------------------------------------------------------- daily sales
+# --------------------------------------------------------------------------- daily sales (v2)
+SALE_CATS = (("ok", "کم می‌شود"), ("return", "برگشت (اضافه می‌شود)"), ("dup", "تکراری"), ("unknown", "شناخته نشد"),
+             ("novol", "حجم نامشخص"), ("tester", "تستر"), ("notsale", "فروش نیست"), ("zero", "تعداد صفر"),
+             ("ignored", "نادیده (همیشه)"), ("off", "دستی کنار گذاشته شد"))
+SALE_CAT = dict(SALE_CATS)
+PROBLEM_CATS = ("dup", "unknown", "novol", "zero")
+
+
+def _json_setting(db, key, default):
+    try:
+        v = json.loads(db.settings.get(key) or "")
+        return v if isinstance(v, type(default)) else default
+    except (ValueError, TypeError):
+        return default
+
+
+def existing_sale_keys(db):
+    return {r["sale_key"] for r in db.q("SELECT m.sale_key FROM movements m JOIN batches b ON b.id=m.batch "
+                                         "WHERE b.undone=0 AND COALESCE(m.undone,0)=0 AND m.sale_key IS NOT NULL")}
+
+
+def vol_text(volume, body):
+    if not volume:
+        return ""
+    return ("بادی %s" % int(volume)) if body or volume in (80, 150) else ("%s میل" % int(volume))
+
+
+def vol_store(volume, body):
+    return ("Body %s" % int(volume)) if body or volume in (80, 150) else "%sml" % int(volume)
+
+
 class SalesImportWindow(tk.Toplevel):
     def __init__(self, app, paths, inbox=False):
         super().__init__(app)
-        self.inbox = inbox
-        self.app = app
-        self.db = app.db
+        self.app, self.db, self.inbox = app, app.db, inbox
         self.title("ثبت فروش روزانه")
         self.configure(bg=P["app"])
         self.transient(app)
-        self.files = []          # (path, kind, hash, rows)
-        problems = []
-        perf = {r["code"]: r for r in app.rows}
+        self.files, problems = [], []
+        self.code_map = _json_setting(self.db, "code_map", {})
+        self.ignore_codes = set(_json_setting(self.db, "ignore_codes", []))
+        self.existing = existing_sale_keys(self.db)
+        self.perf = {r["code"]: r for r in app.rows}
         for p in paths:
             try:
                 kind = "sale_site" if p.lower().endswith(".pdf") else "sale_shop"
-                rows = parse_site_sales(p) if kind == "sale_site" else parse_shop_sales(p)
+                if kind == "sale_site":
+                    rows, n = parse_site_sales(p)
+                else:
+                    rows, n = parse_shop_sales(p), None
             except Exception as e:
                 problems.append("%s: %s" % (os.path.basename(p), e))
                 continue
             h = file_hash(p)
+            warn = []
             prev = self.db.one("SELECT ts FROM batches WHERE file_hash=? AND undone=0", (h,))
+            if prev:
+                warn.append("⚠ همین فایل در %s ثبت شده است" % jdate(prev["ts"], True))
+            if kind == "sale_site" and n is not None and n != len(rows):
+                warn.append("⚠ در PDF %d بارکد دیده شد ولی %d ردیف خوانده شد — فایل را چک کنید" % (n, len(rows)))
+            if kind == "sale_site" and not rows:
+                warn.append("⚠ هیچ ردیفی خوانده نشد (شاید PDF متن ندارد و عکس است)")
+            sig = content_sig(rows) if rows else None
+            similar = None
+            if sig and kind == "sale_site":
+                since = (datetime.datetime.now() - datetime.timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S")
+                similar = self.db.one("SELECT ts, file_name FROM batches WHERE content_sig=? AND undone=0 AND ts>=?",
+                                      (sig, since))
+                if similar and not prev:
+                    warn.append("⚠ محتوای این فایل دقیقاً مثل «%s» است که %s ثبت شده — احتمالاً تکراری است"
+                                % (similar["file_name"], jdate(similar["ts"], True)))
+            f = dict(path=p, kind=kind, hash=h, rows=rows, dup=bool(prev or similar), warn=warn, sig=sig)
             for r in rows:
-                pr = perf.get(r["code"])
-                r["perfume"] = pr
-                r["include"] = True
-                r["status"] = ""
-                if r["sign"] == 0:
-                    r["include"], r["status"] = False, "نوع «%s» — حساب نمی‌شود" % r["kind_text"]
-                elif not pr:
-                    r["include"], r["status"] = False, "کد در لیست عطرها نیست"
-                elif not r["volume"]:
-                    r["include"], r["status"] = False, "حجم مشخص نیست"
-                elif r["volume"] in (3, 5) or (r["volume"] < 10 and not r["body"]):
-                    r["include"], r["status"] = False, "تستر — حساب نمی‌شود"
-                else:
-                    r["grams"] = self.db.usage(pr, r["volume"], r["body"]) * r["qty"] * r["sign"]
-            self.files.append(dict(path=p, kind=kind, hash=h, rows=rows, dup=prev["ts"] if prev else None))
-        m = ttk.Frame(self, padding=14, style="App.TFrame")
-        m.pack(fill="both", expand=True)
-        info = []
-        for f in self.files:
-            info.append("%s — %s — %d ردیف%s" % (os.path.basename(f["path"]), KIND_NAMES[f["kind"]], len(f["rows"]),
-                                                 ("   ⚠ این فایل در %s ثبت شده است!" % jdate(f["dup"], True)) if f["dup"] else ""))
-        info += ["خطا: " + x for x in problems]
-        ttk.Label(m, text="\n".join(info) or "فایلی خوانده نشد", style="App.TLabel", justify="right").pack(anchor="e")
-        card = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
-        card.pack(fill="both", expand=True, pady=10)
-        cols = ("status", "after", "grams", "qty", "vol", "name", "code", "inc")
-        self.tv = ttk.Treeview(card, columns=cols, show="headings", height=8)
-        for c, h, w in (("inc", "کم شود", 60), ("code", "کد", 60), ("name", "عطر", 230), ("vol", "حجم", 70),
-                        ("qty", "تعداد", 55), ("grams", "کسر (g)", 80), ("after", "ادج‌شده بعد از کسر", 130),
-                        ("status", "توضیح", 240)):
-            self.tv.heading(c, text=h)
-            self.tv.column(c, width=w, anchor="e" if c in ("name", "status") else "center")
-        sb = ttk.Scrollbar(card, orient="vertical", command=self.tv.yview)
-        self.tv.configure(yscrollcommand=sb.set)
-        sb.pack(side="left", fill="y")
-        self.tv.pack(fill="both", expand=True, padx=6, pady=6)
-        self.tv.tag_configure("off", foreground=P["muted"])
-        self.tv.tag_configure("neg", background=P["err_bg"])
-        self.tv.tag_configure("low", background=P["amb_bg"])
-        self.tv.bind("<Double-1>", self.toggle)
-        bar = ttk.Frame(m, style="App.TFrame")
-        bar.pack(fill="x")
-        self.sum_lbl = ttk.Label(bar, text="", style="App.TLabel")
-        self.sum_lbl.pack(side="right")
-        ttk.Button(bar, text="ثبت و کم کردن از موجودی", style="Accent.TButton", command=self.apply).pack(side="left")
-        ttk.Button(bar, text="انصراف", command=self.destroy).pack(side="left", padx=8)
-        if self.inbox:
-            ttk.Button(bar, text="این فایل‌ها ثبت نشوند (دیگر نشان نده)", command=self.ignore).pack(side="left")
-        self.mat_lbl = ttk.Label(m, text="", style="App.TLabel", foreground=P["copper"])
-        self.mat_lbl.pack(anchor="e", pady=(4, 0))
-        ttk.Label(m, text="دوبار کلیک روی هر ردیف: حساب شود / نشود.   قرمز: موجودی ادج‌شده منفی می‌شود.",
-                  style="App.TLabel", foreground=P["muted"]).pack(anchor="e", pady=(6, 0))
-        self.fill()
-        fit_geometry(self, 1100, 680, 50, 20)
+                r["file"] = f
+                r["manual_off"] = False
+                r["orig_code"] = r["code"]
+            self.files.append(f)
+        self.problems = problems
+        self.build()
+        self.classify()
+        fit_geometry(self, 1180, 720, 40, 10)
         self.grab_set()
 
+    # ------------------------------------------------------------ rows
     def all_rows(self):
         for f in self.files:
             for r in f["rows"]:
                 yield f, r
 
+    def default_ts(self):
+        return parse_jdate(self.date.get()) or now_iso()
+
+    def classify(self):
+        seen = set()
+        for f, r in self.all_rows():
+            raw = r["raw"]
+            r["code"] = r.get("code_override") or self.code_map.get(raw, self.code_map.get(r["orig_code"], r["orig_code"]))
+            pr = self.perf.get(r["code"])
+            r["perfume"] = pr
+            r["warn"] = []
+            r.pop("grams", None)
+            cat = "ok"
+            if raw in self.ignore_codes or r["code"] in self.ignore_codes:
+                cat = "ignored"
+            elif r["sign"] == 0:
+                cat = "notsale"
+            elif not r["qty"] or r["qty"] <= 0:
+                cat = "zero"
+            elif not pr:
+                cat = "unknown"
+            elif not r["volume"]:
+                cat = "novol"
+            elif r["volume"] < 10 and not r["body"]:
+                cat = "tester"
+            elif f["dup"] or (r["key"] and r["key"] in self.existing):
+                cat = "dup"
+            elif r["key"] and r["key"] in seen:
+                cat = "dup"
+            elif r["sign"] < 0:
+                cat = "return"
+            if r["key"]:
+                seen.add(r["key"])
+            if r.get("force") and cat in ("dup", "ok", "return"):
+                cat = "return" if r["sign"] < 0 else "ok"
+            if r["manual_off"] and cat in ("ok", "return"):
+                cat = "off"
+            r["cat"] = cat
+            r["include"] = cat in ("ok", "return")
+            if pr and r["volume"]:
+                r["grams"] = self.db.usage(pr, r["volume"], r["body"]) * r["qty"] * (r["sign"] or 1)
+                if r["name_vol"] and r["name_vol"] != r["volume"] and not r["body"]:
+                    r["warn"].append("حجم در کد %s است ولی در اسم کالا %s" % (r["volume"], r["name_vol"]))
+                if not pr["active"]:
+                    r["warn"].append("عطر غیرفعال است")
+                if not size_key(r["volume"], r["body"]) and cat in ("ok", "return"):
+                    r["warn"].append("سایز غیرمعمول؛ مواد اولیه کم نمی‌شود")
+            if r["date"]:
+                try:
+                    d = datetime.datetime.strptime(r["date"][:10], "%Y-%m-%d").date()
+                    age = (datetime.date.today() - d).days
+                    if age > 31:
+                        r["warn"].append("تاریخ قدیمی (%d روز پیش)" % age)
+                    elif age < 0:
+                        r["warn"].append("تاریخ آینده!")
+                except ValueError:
+                    pass
+            if cat == "dup":
+                r["status"] = "قبلاً ثبت شده" if (r["key"] in self.existing or f["dup"]) else "تکراری در همین فایل‌ها"
+            elif cat == "notsale":
+                r["status"] = "نوع «%s» — حساب نمی‌شود" % r["kind_text"]
+            elif cat == "unknown":
+                r["status"] = "کد «%s» شناخته نشد — دوبار کلیک: وصل کردن به عطر" % r["raw"]
+            elif cat == "novol":
+                r["status"] = "حجم مشخص نیست — دوبار کلیک: تعیین حجم"
+            else:
+                r["status"] = SALE_CAT[cat]
+        self.fill()
+
+    # ------------------------------------------------------------ UI
+    def build(self):
+        m = ttk.Frame(self, padding=12, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        info = []
+        for f in self.files:
+            info.append("%s — %s — %d ردیف" % (os.path.basename(f["path"]), KIND_NAMES[f["kind"]], len(f["rows"])))
+        ttk.Label(m, text="\n".join(info) or "فایلی خوانده نشد", style="App.TLabel", justify="right").pack(anchor="e")
+        warns = [w for f in self.files for w in f["warn"]] + ["خطا: " + x for x in self.problems]
+        if warns:
+            tk.Label(m, text="\n".join(warns), bg=P["err_bg"], fg=P["err"], font=self.app.F["base"], justify="right",
+                     padx=10, pady=6).pack(fill="x", pady=(6, 0))
+        top = ttk.Frame(m, style="App.TFrame")
+        top.pack(fill="x", pady=(8, 0))
+        ttk.Label(top, text="تاریخ فروش برای ردیف‌های بدون تاریخ (PDF سایت):", style="App.TLabel").pack(side="right")
+        self.date = tk.StringVar(value=today_j())
+        de = ttk.Entry(top, textvariable=self.date, width=11, justify="center")
+        de.pack(side="right", padx=6)
+        de.bind("<FocusOut>", lambda e: self.fill())
+        ttk.Label(top, text="نمایش:", style="App.TLabel").pack(side="left")
+        self.view = tk.StringVar(value="همه")
+        cb = ttk.Combobox(top, textvariable=self.view, state="readonly", width=16, justify="right",
+                          values=["همه", "فقط کم‌شونده‌ها", "فقط مشکل‌دارها", "فقط هشدارها"])
+        cb.pack(side="left", padx=6)
+        cb.bind("<<ComboboxSelected>>", lambda e: self.fill())
+        self.summary = tk.Frame(m, bg=P["app"])
+        self.summary.pack(fill="x", pady=(8, 0))
+        cols = (("warn", "هشدار", 210), ("status", "وضعیت", 230), ("after", "ادج‌شده بعد", 90), ("grams", "کسر (گرم)", 75),
+                ("date", "تاریخ", 85), ("qty", "تعداد", 50), ("vol", "حجم", 70), ("name", "کالا", 230),
+                ("code", "کد", 60), ("inc", "✓", 34))
+        self.tv = _card_tree(m, cols, None, height=8, anchors={"name": "e", "status": "e", "warn": "e"}, stretch=("name",))
+        self.tv.tag_configure("off", foreground="#A89E94")
+        self.tv.tag_configure("bad", background=P["err_bg"])
+        self.tv.tag_configure("warn", background=P["amb_bg"])
+        self.tv.tag_configure("neg", foreground=P["err"])
+        self.tv.bind("<Double-1>", self.on_double)
+        self.tv.bind("<Button-3>", self.on_menu)
+        bar = ttk.Frame(m, style="App.TFrame")
+        bar.pack(fill="x", pady=(8, 0))
+        ttk.Button(bar, text="ثبت و کم کردن از موجودی", style="Accent.TButton", command=self.apply).pack(side="left")
+        ttk.Button(bar, text="انصراف", command=self.destroy).pack(side="left", padx=8)
+        if self.inbox:
+            ttk.Button(bar, text="این فایل‌ها ثبت نشوند", command=self.ignore_files).pack(side="left")
+        ttk.Button(bar, text="لیست مشکل‌دارها (اکسل)", command=self.export_problems).pack(side="right")
+        self.mat_lbl = ttk.Label(m, text="", style="App.TLabel", foreground=P["copper"])
+        self.mat_lbl.pack(anchor="e", pady=(4, 0))
+        ttk.Label(m, text="دوبار کلیک: ردیف شناخته‌نشده را به عطر وصل کنید / حجم را تعیین کنید / حساب شود یا نشود.   "
+                          "راست‌کلیک: گزینه‌های بیشتر (مثلاً «همیشه نادیده بگیر» برای کیف و جعبه‌ی هدیه).",
+                  style="App.TLabel", foreground=P["muted"]).pack(anchor="e", pady=(2, 0))
+
+    def visible(self, r):
+        v = self.view.get()
+        if v == "فقط کم‌شونده‌ها":
+            return r["include"]
+        if v == "فقط مشکل‌دارها":
+            return r["cat"] in PROBLEM_CATS
+        if v == "فقط هشدارها":
+            return bool(r["warn"]) or r["cat"] in PROBLEM_CATS
+        return True
+
     def fill(self):
         self.tv.delete(*self.tv.get_children())
-        after = {}
+        after, counts = {}, {}
         n, g = 0, 0.0
-        low = self.db.settings["low"]
+        dts = []
         for i, (f, r) in enumerate(self.all_rows()):
+            counts[r["cat"]] = counts.get(r["cat"], 0) + 1
             pr = r["perfume"]
-            tag = "off"
             aft = ""
-            if r["include"] and pr:
-                cur = after.get(r["code"], pr["edged"] or 0)
-                cur -= r["grams"]
+            if r["include"]:
+                cur = after.get(r["code"], pr["edged"] or 0) - r["grams"]
                 after[r["code"]] = cur
                 aft = fmt_g(cur)
-                tag = "neg" if cur < 0 else ("low" if cur < low else "")
                 n += 1
                 g += r["grams"]
+                dts.append((r["date"] or self.default_ts())[:10])
+            if not self.visible(r):
+                continue
+            tags = []
+            if not r["include"]:
+                tags.append("bad" if r["cat"] in PROBLEM_CATS else "off")
+            elif r["warn"]:
+                tags.append("warn")
+            if aft and float(aft.replace(",", "")) < 0:
+                tags.append("neg")
             name = ("%s %s" % (pr["brand"] or "", pr["name"] or "")).strip() if pr else r["name"]
-            vol = ("بادی %s" % r["volume"]) if r["body"] or r["volume"] in (80, 150) else (
-                "%s میل" % r["volume"] if r["volume"] else "")
-            self.tv.insert("", "end", iid=str(i), tags=(tag,), values=(
-                r["status"] + ((" — " if r["status"] else "") + "برگشت (اضافه می‌شود)" if r["sign"] < 0 else ""),
-                aft, fmt_g(r.get("grams")) if r["include"] else "", r["qty"], vol, name, r["code"],
-                "✓" if r["include"] else "—"))
-        self.sum_lbl.configure(text="%d ردیف حساب می‌شود   ·   مجموع کسر از ادج‌شده: %s گرم" % (n, fmt_g(g)))
+            if pr and r["raw"] != r["code"] and "-" not in r["raw"]:
+                name += "  (از «%s»)" % r["raw"]
+            self.tv.insert("", "end", iid=str(i), tags=tuple(tags), values=(
+                "، ".join(r["warn"]), r["status"], aft, fmt_g(r.get("grams")) if r["include"] else "",
+                jdate(r["date"]) if r["date"] else "(%s)" % self.date.get(), fmt_g(r["qty"]) if r["qty"] else "0",
+                vol_text(r["volume"], r["body"]), name[:70], r["code"], "✓" if r["include"] else ""))
+        for w in self.summary.winfo_children():
+            w.destroy()
+        tk.Label(self.summary, text="%d ردیف کم می‌شود (%s گرم)" % (n, fmt_g(g)), bg=P["ok_bg"], fg=P["ok"],
+                 font=self.app.F["base"], padx=8, pady=3).pack(side="right", padx=(0, 6))
+        for cat, lbl in SALE_CATS:
+            if cat in ("ok",) or not counts.get(cat):
+                continue
+            bad = cat in PROBLEM_CATS
+            tk.Label(self.summary, text="%s: %d" % (lbl, counts[cat]), bg=P["err_bg"] if bad else P["cream2"],
+                     fg=P["err"] if bad else P["brown"], font=self.app.F["base"], padx=8, pady=3).pack(side="right", padx=(0, 6))
+        nw = sum(1 for _, r in self.all_rows() if r["warn"])
+        if nw:
+            tk.Label(self.summary, text="هشدار: %d" % nw, bg=P["amb_bg"], fg=P["amb"], font=self.app.F["base"],
+                     padx=8, pady=3).pack(side="right", padx=(0, 6))
+        if dts:
+            a, b = min(dts), max(dts)
+            tk.Label(self.summary, text="تاریخ فروش: %s" % (jdate(a) if a == b else "%s تا %s" % (jdate(a), jdate(b))),
+                     bg=P["app"], fg=P["muted"], font=self.app.F["small"]).pack(side="left")
         use = self.material_use()
-        names = {m["id"]: (m["name"], m["unit"] or "") for m in material_rows(self.db)}
+        names = {mm["id"]: (mm["name"], mm["unit"] or "") for mm in material_rows(self.db)}
         self.mat_lbl.configure(text=("مواد اولیه که کم می‌شود: " + "، ".join(
-            "%s %s %s" % (names[k][0], fmt_g(-v), names[k][1]) for k, v in use.items() if v)) if use else "")
+            "%s %s %s" % (names[k][0], fmt_g(-v), names[k][1]) for k, v in use.items() if v and k in names)) if use else "")
+
+    def row_at(self, iid):
+        return list(self.all_rows())[int(iid)]
+
+    def on_double(self, e):
+        iid = self.tv.identify_row(e.y)
+        if not iid:
+            return
+        f, r = self.row_at(iid)
+        if r["cat"] in ("unknown", "novol"):
+            return RowFixDialog(self, r)
+        if r["cat"] in ("ok", "return", "off"):
+            r["manual_off"] = not r["manual_off"]
+        elif r["cat"] == "dup":
+            if messagebox.askyesno(self.title(), "این ردیف تکراری تشخیص داده شده. مطمئنید باز هم کم شود؟", parent=self):
+                r["force"] = True
+        self.classify()
+
+    def on_menu(self, e):
+        iid = self.tv.identify_row(e.y)
+        if not iid:
+            return
+        self.tv.selection_set(iid)
+        f, r = self.row_at(iid)
+        mn = tk.Menu(self, tearoff=0, font=self.app.F["base"])
+        mn.add_command(label="وصل کردن به عطر / تعیین حجم…", command=lambda: RowFixDialog(self, r))
+        mn.add_command(label="همیشه نادیده بگیر (کد «%s»)" % r["raw"], command=lambda: self.ignore_code(r))
+        if r["cat"] in ("ok", "return", "off"):
+            mn.add_command(label="حساب شود / نشود", command=lambda: (r.__setitem__("manual_off", not r["manual_off"]), self.classify()))
+        try:
+            mn.tk_popup(e.x_root, e.y_root)
+        finally:
+            mn.grab_release()
+
+    def ignore_code(self, r):
+        if not messagebox.askyesno(self.title(), "کد «%s» (%s) از این به بعد همیشه نادیده گرفته شود؟\n"
+                                                 "(برای کالاهایی که عطر نیستند، مثل کیف یا جعبه‌ی هدیه)" % (r["raw"], r["name"][:40]),
+                                   parent=self):
+            return
+        self.ignore_codes.add(r["raw"])
+        self.db.save_settings({"ignore_codes": json.dumps(sorted(self.ignore_codes), ensure_ascii=False)})
+        self.classify()
+
+    def learn_map(self, raw, code):
+        self.code_map[raw] = code
+        self.db.save_settings({"code_map": json.dumps(self.code_map, ensure_ascii=False)})
 
     def material_use(self, rows=None):
-        """material id -> total change (negative = used) for the included rows"""
-        mats = [m for m in material_rows(self.db) if m["active"]]
+        mats = [mm for mm in material_rows(self.db) if mm["active"]]
         out = {}
         for f, r in (rows if rows is not None else [(f, r) for f, r in self.all_rows() if r["include"]]):
             k = size_key(r["volume"], r["body"])
             if not k:
                 continue
-            for m in mats:
-                u = m["use_" + k]
+            for mm in mats:
+                u = mm["use_" + k]
                 if u:
-                    out[m["id"]] = out.get(m["id"], 0.0) - u * r["qty"] * (r["sign"] or 1)
+                    out[mm["id"]] = out.get(mm["id"], 0.0) - u * r["qty"] * (r["sign"] or 1)
         return out
 
-    def ignore(self):
-        try:
-            ign = set(json.loads(self.db.settings.get("inbox_ignored") or "[]"))
-        except ValueError:
-            ign = set()
+    def ignore_files(self):
+        ign = set(_json_setting(self.db, "inbox_ignored", []))
         ign |= {f["hash"] for f in self.files}
         self.db.save_settings({"inbox_ignored": json.dumps(sorted(ign))})
         self.destroy()
         self.app.refresh()
 
-    def toggle(self, e):
-        iid = self.tv.identify_row(e.y)
-        if not iid:
+    def export_problems(self):
+        rows = [r for _, r in self.all_rows() if not r["include"] or r["warn"]]
+        if not rows:
+            return messagebox.showinfo(self.title(), "ردیف مشکل‌دار یا هشداری نیست.", parent=self)
+        p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                         initialfile="ردیف‌های-مشکل‌دار-%s.xlsx" % today_j().replace("/", "-"),
+                                         filetypes=[("Excel", "*.xlsx")])
+        if not p:
             return
-        f, r = list(self.all_rows())[int(iid)]
-        if not r["perfume"] or not r["volume"]:
-            return
-        r["include"] = not r["include"]
-        if r["include"] and "grams" not in r:
-            r["grams"] = self.db.usage(r["perfume"], r["volume"], r["body"]) * r["qty"] * (r["sign"] or 1)
-        self.fill()
+        import openpyxl
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["فایل", "ردیف فایل", "کد", "کالا", "حجم", "تعداد", "فاکتور", "مشتری", "وضعیت", "هشدار"])
+        for r in rows:
+            ws.append([os.path.basename(r["file"]["path"]), r["line"], r["raw"], r["name"], r["volume"], r["qty"], r["ref"],
+                       r["customer"], r["status"], "، ".join(r["warn"])])
+        _xl_style(ws, 1, 10, [22, 9, 10, 46, 7, 7, 10, 18, 34, 34])
+        wb.save(p)
+        L.open_path(p)
 
     def apply(self):
         rows = [(f, r) for f, r in self.all_rows() if r["include"]]
         if not rows:
             return messagebox.showinfo(self.title(), "ردیفی برای ثبت نیست.", parent=self)
-        if any(f["dup"] for f in self.files) and not messagebox.askyesno(
-                self.title(), "بعضی از این فایل‌ها قبلاً ثبت شده‌اند. دوباره کم شود؟", parent=self):
+        bad = sum(1 for _, r in self.all_rows() if r["cat"] in ("unknown", "novol"))
+        if bad and not messagebox.askyesno(self.title(), "%d ردیف شناخته نشده و کم نمی‌شود (در تاریخچه می‌ماند).\nادامه بدهیم؟" % bad,
+                                           parent=self):
             return
+        dflt = self.default_ts()
+        batches = []
         with self.db.tx("ثبت فروش: %s — %d ردیف، %s گرم" % (
                 "، ".join(os.path.basename(f["path"]) for f in self.files), len(rows),
                 fmt_g(sum(r["grams"] for _, r in rows)))) as con:
             for f in self.files:
                 fr = [r for r in f["rows"] if r["include"]]
-                if not fr:
+                if not fr and not f["rows"]:
                     continue
+                dts = [(r["date"] or dflt)[:10] for r in fr] or [dflt[:10]]
                 b = self.app.new_batch(con, f["kind"], len(fr), os.path.basename(f["path"]), f["hash"])
+                con.execute("UPDATE batches SET content_sig=?, sale_from=?, sale_to=? WHERE id=?",
+                            (f["sig"], min(dts), max(dts), b))
+                batches.append(b)
+                channel = "site" if f["kind"] == "sale_site" else "shop"
                 for r in fr:
                     kind = "return" if r["sign"] < 0 else f["kind"]
-                    vol = ("Body %s" % r["volume"]) if r["body"] or r["volume"] in (80, 150) else "%sml" % r["volume"]
-                    self.app.move(con, b, kind, r["code"], edged=-r["grams"], qty=r["qty"], volume=vol,
-                                  ref=r.get("ref", ""), note="%s ردیف %s" % (os.path.basename(f["path"]), r["line"]))
+                    note = ("فاکتور %s — %s" % (r["ref"], r["customer"])).strip(" —") if r["ref"] or r["customer"] else \
+                        os.path.basename(f["path"])
+                    self.app.move(con, b, kind, r["code"], edged=-r["grams"], qty=r["qty"], volume=vol_store(r["volume"], r["body"]),
+                                  ref=r["ref"], note=note, ts=r["date"] or dflt, sale_key=r["key"], channel=channel)
                 for mid, q in self.material_use([(f, r) for r in fr]).items():
                     if q:
                         mat_move(con, b, mid, q, "فروش %s" % os.path.basename(f["path"]))
+                for r in f["rows"]:
+                    if not r["include"]:
+                        con.execute("INSERT INTO skipped_rows(batch, file, line, code, volume, qty, reason, name) "
+                                    "VALUES(?,?,?,?,?,?,?,?)", (b, os.path.basename(f["path"]), r["line"], r["raw"],
+                                                               vol_text(r["volume"], r["body"]), r["qty"], r["status"], r["name"][:120]))
         self.destroy()
         self.app.refresh()
-        neg = [r for r in self.app.rows if (r["edged"] or 0) < 0]
-        edge = edge_candidates(self.app)
-        msg = "فروش ثبت شد و از موجودی کم شد (%d ردیف).%s\nاگر اشتباه بود، از «تاریخچه‌ی ثبت‌ها» لغوش کنید." % (
-            len(rows), ("\n⚠ موجودی ادج‌شده‌ی %d عطر منفی است." % len(neg)) if neg else "")
+        SaleSummaryWindow(self.app, batches)
+
+
+class RowFixDialog(Dialog):
+    """connect an unrecognised sales row to a perfume and/or give it a size"""
+
+    def __init__(self, win, r):
+        super().__init__(win.app, "اصلاح ردیف فروش")
+        self.win, self.rw = win, r
+        ttk.Label(self.body, text="کالا در فایل: %s\nکد در فایل: %s" % (r["name"][:80], r["raw"]), justify="right").grid(
+            row=self.r, column=0, columnspan=2, sticky="e", pady=(0, 8))
+        self.r += 1
+        rows = sorted(win.app.rows, key=lambda x: code_key(x["code"]))
+        self.labels = [item_label(x) for x in rows]
+        self.by_label = {item_label(x): x["code"] for x in rows}
+        self.item = tk.StringVar(value=item_label(r["perfume"]) if r["perfume"] else "")
+        self.cb = ttk.Combobox(self.body, textvariable=self.item, values=self.labels[:300], width=46, justify="right")
+        self.cb.bind("<KeyRelease>", self.filt)
+        self.row("عطر (کد یا اسم را تایپ کنید):", self.cb)
+        self.vol = tk.StringVar(value=vol_text(r["volume"], r["body"]))
+        self.row("حجم:", ttk.Combobox(self.body, textvariable=self.vol, width=14, justify="right",
+                                       values=["۱۰ میل", "۳۰ میل", "۵۰ میل", "۱۰۰ میل", "بادی 80", "بادی 150"]))
+        self.learn = tk.BooleanVar(value=True)
+        ttk.Checkbutton(self.body, text="یاد بگیر: کد «%s» از این به بعد همیشه همین عطر باشد" % r["raw"],
+                        variable=self.learn).grid(row=self.r, column=0, columnspan=2, sticky="e")
+        self.r += 1
+        bb = self.buttons("اعمال", self.ok)
+        ttk.Button(bb, text="همیشه نادیده بگیر", command=self.ignore).pack(side="left")
+        self.place()
+        self.cb.focus_set()
+
+    def filt(self, e):
+        if e.keysym in ("Up", "Down", "Return", "Escape"):
+            return
+        t = L.norm_search(self.item.get())
+        self.cb.configure(values=[x for x in self.labels if t in L.norm_search(x)][:300] if t else self.labels[:300])
+
+    def ok(self):
+        code = self.by_label.get(self.item.get())
+        if not code:
+            return self.err("عطر را از لیست انتخاب کنید.")
+        v = self.vol.get().translate(_DIGITS)
+        m = re.search(r"(\d+)", v)
+        if not m:
+            return self.err("حجم را انتخاب کنید.")
+        r = self.rw
+        if code != r["orig_code"]:
+            if self.learn.get():
+                self.win.learn_map(r["raw"], code)
+                r.pop("code_override", None)
+            else:
+                r["code_override"] = code
+        r["volume"] = int(m.group(1))
+        r["body"] = "بادی" in v
+        self.destroy()
+        self.win.classify()
+
+    def ignore(self):
+        self.destroy()
+        self.win.ignore_code(self.rw)
+
+
+class SaleSummaryWindow(tk.Toplevel):
+    """after a sales import / manual sale: exactly what was deducted and what was skipped (for double-checking)"""
+
+    def __init__(self, app, batch_ids, title="خلاصه‌ی ثبت فروش"):
+        super().__init__(app)
+        self.app, self.db, self.batches = app, app.db, batch_ids
+        self.title(title)
+        self.configure(bg=P["app"])
+        self.transient(app)
+        m = ttk.Frame(self, padding=14, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        ph = ",".join("?" * len(batch_ids)) or "''"
+        names = {r["code"]: ("%s %s" % (r["brand"] or "", r["name"] or "")).strip() for r in app.rows}
+        self.mv = self.db.q("SELECT * FROM movements WHERE batch IN (%s) ORDER BY code" % ph, tuple(batch_ids))
+        self.sk = self.db.q("SELECT * FROM skipped_rows WHERE batch IN (%s) ORDER BY id" % ph, tuple(batch_ids))
+        grams = sum(-(x["edged"] or 0) for x in self.mv)
+        bottles = sum((x["qty"] or 0) * (-1 if x["kind"] == "return" else 1) for x in self.mv)
+        tk.Label(m, text="✓ %d ردیف ثبت شد   ·   %s شیشه   ·   %s گرم از ادج‌شده کم شد   ·   %d ردیف ثبت نشد" % (
+            len(self.mv), fmt_g(bottles), fmt_g(grams), len(self.sk)), bg=P["ok_bg"], fg=P["ok"], font=self.app.F["head"],
+            padx=10, pady=6).pack(fill="x")
+        nb = ttk.Notebook(m)
+        nb.pack(fill="both", expand=True, pady=(10, 0))
+        t1 = ttk.Frame(nb, padding=6)
+        nb.add(t1, text="کم شد (%d)" % len(self.mv))
+        tv = _card_tree(t1, (("note", "فاکتور / توضیح", 200), ("edged", "گرم", 70), ("qty", "تعداد", 55), ("vol", "حجم", 70),
+                             ("date", "تاریخ فروش", 90), ("name", "عطر", 260), ("code", "کد", 60)), None,
+                        anchors={"name": "e", "note": "e"}, stretch=("name",))
+        for x in self.mv:
+            v = str(x["volume"] or "")
+            mm = re.search(r"(\d+)", v)
+            tv.insert("", "end", values=(x["note"] or "", fmt_g(-(x["edged"] or 0)),
+                                         ("%s%s" % ("-" if x["kind"] == "return" else "", fmt_g(x["qty"]))),
+                                         vol_text(int(mm.group(1)) if mm else None, "Body" in v), jdate(x["ts"]),
+                                         names.get(x["code"], ""), x["code"]))
+        t2 = ttk.Frame(nb, padding=6)
+        nb.add(t2, text="ثبت نشد (%d)" % len(self.sk))
+        tv2 = _card_tree(t2, (("reason", "دلیل", 300), ("qty", "تعداد", 55), ("vol", "حجم", 70), ("name", "کالا", 300),
+                              ("code", "کد", 70), ("line", "ردیف فایل", 70)), None, anchors={"name": "e", "reason": "e"},
+                         stretch=("name",))
+        for x in self.sk:
+            tv2.insert("", "end", values=(x["reason"] or "", fmt_g(x["qty"]) if x["qty"] else "", x["volume"] or "",
+                                          (x["name"] or "")[:80], x["code"] or "", x["line"] or ""))
+        bar = ttk.Frame(m, style="App.TFrame")
+        bar.pack(fill="x", pady=(10, 0))
+        ttk.Button(bar, text="بستن", command=self.destroy).pack(side="left")
+        ttk.Button(bar, text="اکسل / چاپ برای تطبیق", command=self.export).pack(side="left", padx=8)
+        edge = edge_candidates(app)
         if edge:
-            if messagebox.askyesno(APP_TITLE, msg + "\n\n%d عطر ادج‌شده‌ی کم دارند ولی اویل دارند.\nپیشنهاد ادج باز شود؟" % len(edge)):
-                EdgePlanWindow(self.app)
-        else:
-            messagebox.showinfo(APP_TITLE, msg)
+            ttk.Button(bar, text="پیشنهاد ادج (%d عطر)" % len(edge), style="Accent.TButton",
+                       command=lambda: (self.destroy(), EdgePlanWindow(app))).pack(side="right")
+        neg = [r for r in app.rows if r["active"] and (r["edged"] or 0) < 0]
+        if neg:
+            ttk.Label(bar, text="⚠ ادج‌شده‌ی %d عطر منفی است" % len(neg), style="App.TLabel",
+                      foreground=P["err"]).pack(side="right", padx=10)
+        fit_geometry(self, 1000, 620, 80, 40)
+
+    def export(self):
+        p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                         initialfile="ثبت-فروش-%s.xlsx" % today_j().replace("/", "-"), filetypes=[("Excel", "*.xlsx")])
+        if not p:
+            return
+        import openpyxl
+        names = {r["code"]: ("%s %s" % (r["brand"] or "", r["name"] or "")).strip() for r in self.app.rows}
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "کم شد"
+        ws.append(["✓", "تاریخ فروش", "کد", "عطر", "حجم", "تعداد", "گرم", "فاکتور / توضیح"])
+        for x in self.mv:
+            ws.append(["☐", jdate(x["ts"]), x["code"], names.get(x["code"], ""), x["volume"],
+                       (-1 if x["kind"] == "return" else 1) * (x["qty"] or 0), round(-(x["edged"] or 0), 1), x["note"]])
+        _xl_style(ws, 1, 8, [4, 12, 8, 36, 10, 7, 8, 30])
+        ws.print_options.gridLines = True
+        ws2 = wb.create_sheet("ثبت نشد")
+        ws2.append(["فایل", "ردیف فایل", "کد", "کالا", "حجم", "تعداد", "دلیل"])
+        for x in self.sk:
+            ws2.append([x["file"], x["line"], x["code"], x["name"], x["volume"], x["qty"], x["reason"]])
+        _xl_style(ws2, 1, 7, [22, 9, 10, 46, 9, 7, 40])
+        wb.save(p)
+        L.open_path(p)
+
+
+# --------------------------------------------------------------------------- manual sale (gift, exhibition, colleague …)
+class CodeMapWindow(tk.Toplevel):
+    """codes the sales import learned (file code -> perfume) and codes it always ignores"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app, self.db = app, app.db
+        self.title("کدهای یادگرفته‌شده در ثبت فروش")
+        self.configure(bg=P["app"])
+        self.transient(app)
+        m = ttk.Frame(self, padding=14, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        self.tv = _card_tree(m, (("to", "وصل به عطر", 300), ("kind", "نوع", 120), ("raw", "کد در فایل فروش", 140)), None,
+                             anchors={"to": "e"}, stretch=("to",))
+        bar = ttk.Frame(m, style="App.TFrame")
+        bar.pack(fill="x", pady=(8, 0))
+        ttk.Button(bar, text="حذف انتخاب‌شده", command=self.remove).pack(side="right")
+        ttk.Button(bar, text="بستن", command=self.destroy).pack(side="left")
+        self.fill()
+        fit_geometry(self, 640, 420, 200, 100)
+
+    def fill(self):
+        self.tv.delete(*self.tv.get_children())
+        names = {r["code"]: item_label(r) for r in self.app.rows}
+        for raw, code in sorted(_json_setting(self.db, "code_map", {}).items()):
+            self.tv.insert("", "end", iid="m|" + raw, values=(names.get(code, code), "وصل به عطر", raw))
+        for raw in sorted(_json_setting(self.db, "ignore_codes", [])):
+            self.tv.insert("", "end", iid="i|" + raw, values=("—", "همیشه نادیده", raw))
+
+    def remove(self):
+        cm, ig = _json_setting(self.db, "code_map", {}), set(_json_setting(self.db, "ignore_codes", []))
+        for iid in self.tv.selection():
+            t, raw = iid.split("|", 1)
+            if t == "m":
+                cm.pop(raw, None)
+            else:
+                ig.discard(raw)
+        self.db.save_settings({"code_map": json.dumps(cm, ensure_ascii=False),
+                               "ignore_codes": json.dumps(sorted(ig), ensure_ascii=False)})
+        self.fill()
+
+
+class ManualSaleWindow(tk.Toplevel):
+    SIZES = ["۱۰ میل", "۳۰ میل", "۵۰ میل", "۱۰۰ میل", "بادی 80", "بادی 150"]
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app, self.db = app, app.db
+        self.title("ثبت فروش دستی (خارج از سایت و فروش حضوری)")
+        self.configure(bg=P["app"])
+        self.transient(app)
+        self.lines = []
+        m = ttk.Frame(self, padding=14, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        top = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        top.pack(fill="x")
+        f = ttk.Frame(top, padding=10)
+        f.pack(fill="x")
+        rows = sorted([r for r in app.rows], key=lambda x: code_key(x["code"]))
+        self.labels = [item_label(x) for x in rows]
+        self.by_label = {item_label(x): x["code"] for x in rows}
+        ttk.Label(f, text="عطر:").grid(row=0, column=7, sticky="e")
+        self.item = tk.StringVar()
+        self.cb = ttk.Combobox(f, textvariable=self.item, values=self.labels[:300], width=40, justify="right")
+        self.cb.grid(row=0, column=6, padx=4)
+        self.cb.bind("<KeyRelease>", self.filt)
+        ttk.Label(f, text="حجم:").grid(row=0, column=5, sticky="e")
+        self.size = tk.StringVar(value="۵۰ میل")
+        ttk.Combobox(f, textvariable=self.size, values=self.SIZES, width=10, justify="right").grid(row=0, column=4, padx=4)
+        ttk.Label(f, text="تعداد:").grid(row=0, column=3, sticky="e")
+        self.qty = tk.StringVar(value="1")
+        qe = ttk.Entry(f, textvariable=self.qty, width=5, justify="center")
+        qe.grid(row=0, column=2, padx=4)
+        qe.bind("<Return>", lambda e: self.add())
+        self.ret = tk.BooleanVar()
+        ttk.Checkbutton(f, text="برگشتی", variable=self.ret).grid(row=0, column=1, padx=4)
+        ttk.Button(f, text="+ افزودن", style="Accent.TButton", command=self.add).grid(row=0, column=0, rowspan=2, padx=(8, 0))
+        ttk.Label(f, text="کانال / دلیل:").grid(row=1, column=7, sticky="e", pady=(6, 0))
+        chans = [c.strip() for c in re.split(r"[،,]", self.db.settings.get("manual_channels") or "") if c.strip()]
+        self.chan = tk.StringVar(value=chans[0] if chans else "سایر")
+        ttk.Combobox(f, textvariable=self.chan, values=chans, width=18, justify="right").grid(row=1, column=6, sticky="e", padx=4, pady=(6, 0))
+        ttk.Label(f, text="تاریخ:").grid(row=1, column=5, sticky="e", pady=(6, 0))
+        self.date = tk.StringVar(value=today_j())
+        ttk.Entry(f, textvariable=self.date, width=11, justify="center").grid(row=1, column=4, padx=4, pady=(6, 0))
+        ttk.Label(f, text="توضیح:").grid(row=1, column=3, sticky="e", pady=(6, 0))
+        self.note = tk.StringVar()
+        ttk.Entry(f, textvariable=self.note, width=22, justify="right").grid(row=1, column=1, columnspan=2, padx=4, pady=(6, 0))
+        ttk.Label(m, text="مثل فروش عادی از عطر ادج‌شده و مواد اولیه کم می‌شود و در گزارش فروش و مصرف روزانه هم حساب می‌شود. "
+                          "کانال جدید را می‌توانید تایپ کنید.", style="App.TLabel", foreground=P["muted"]).pack(anchor="e", pady=(6, 0))
+        self.tv = _card_tree(m, (("note", "توضیح", 160), ("date", "تاریخ", 90), ("chan", "کانال", 110), ("qty", "تعداد", 60),
+                                 ("vol", "حجم", 80), ("name", "عطر", 300)), None, anchors={"name": "e", "note": "e"},
+                             stretch=("name",))
+        self.tv.bind("<Delete>", lambda e: self.remove())
+        bar = ttk.Frame(m, style="App.TFrame")
+        bar.pack(fill="x", pady=(10, 0))
+        ttk.Button(bar, text="ثبت و کم کردن از موجودی", style="Accent.TButton", command=self.apply).pack(side="left")
+        ttk.Button(bar, text="انصراف", command=self.destroy).pack(side="left", padx=8)
+        ttk.Button(bar, text="حذف ردیف", command=self.remove).pack(side="right")
+        fit_geometry(self, 1000, 560, 60, 40)
+        self.cb.focus_set()
+
+    def filt(self, e):
+        if e.keysym in ("Up", "Down", "Return", "Escape"):
+            return
+        t = L.norm_search(self.item.get())
+        self.cb.configure(values=[x for x in self.labels if t in L.norm_search(x)][:300] if t else self.labels[:300])
+
+    def add(self):
+        code = self.by_label.get(self.item.get())
+        if not code:
+            return messagebox.showwarning(self.title(), "عطر را از لیست انتخاب کنید (کد یا اسم را تایپ کنید).", parent=self)
+        sz = self.size.get().translate(_DIGITS)
+        mm = re.search(r"(\d+)", sz)
+        q = num(self.qty.get())
+        if not mm or not q or q <= 0:
+            return messagebox.showwarning(self.title(), "حجم و تعداد را درست وارد کنید.", parent=self)
+        d = parse_jdate(self.date.get())
+        if not d:
+            return messagebox.showwarning(self.title(), "تاریخ درست نیست (مثلاً %s)." % today_j(), parent=self)
+        self.lines.append(dict(code=code, label=self.item.get(), volume=int(mm.group(1)), body="بادی" in sz, qty=q,
+                               ret=self.ret.get(), chan=self.chan.get().strip() or "سایر", date=d, note=self.note.get().strip()))
+        self.item.set("")
+        self.qty.set("1")
+        self.ret.set(False)
+        self.fill()
+        self.cb.focus_set()
+
+    def remove(self):
+        for iid in sorted(self.tv.selection(), key=int, reverse=True):
+            del self.lines[int(iid)]
+        self.fill()
+
+    def fill(self):
+        self.tv.delete(*self.tv.get_children())
+        for i, ln in enumerate(self.lines):
+            self.tv.insert("", "end", iid=str(i), values=(ln["note"], jdate(ln["date"]), ln["chan"],
+                                                          ("-" if ln["ret"] else "") + fmt_g(ln["qty"]),
+                                                          vol_text(ln["volume"], ln["body"]), ln["label"]))
+
+    def apply(self):
+        if not self.lines:
+            return messagebox.showinfo(self.title(), "لیست خالی است.", parent=self)
+        perf = {r["code"]: r for r in self.app.rows}
+        mats = [mm for mm in material_rows(self.db) if mm["active"]]
+        with self.db.tx("فروش دستی: " + "، ".join("%s %s ×%s (%s)" % (ln["code"], vol_text(ln["volume"], ln["body"]),
+                                                                      fmt_g(ln["qty"]), ln["chan"]) for ln in self.lines[:12])) as con:
+            b = self.app.new_batch(con, "sale_manual", len(self.lines), note="فروش دستی")
+            use = {}
+            for ln in self.lines:
+                sign = -1 if ln["ret"] else 1
+                g = self.db.usage(perf[ln["code"]], ln["volume"], ln["body"]) * ln["qty"] * sign
+                self.app.move(con, b, "return" if ln["ret"] else "sale_manual", ln["code"], edged=-g, qty=ln["qty"],
+                              volume=vol_store(ln["volume"], ln["body"]), note=("%s — %s" % (ln["chan"], ln["note"])).strip(" —"),
+                              ts=ln["date"], channel="manual:" + ln["chan"])
+                k = size_key(ln["volume"], ln["body"])
+                for mm in mats:
+                    u = mm["use_" + k] if k else None
+                    if u:
+                        use[mm["id"]] = use.get(mm["id"], 0.0) - u * ln["qty"] * sign
+            for mid, q in use.items():
+                mat_move(con, b, mid, q, "فروش دستی")
+        self.destroy()
+        self.app.refresh()
+        SaleSummaryWindow(self.app, [b], "خلاصه‌ی فروش دستی")
+
+
+# --------------------------------------------------------------------------- undo a single row of a batch
+def undo_movement(app, mid):
+    db = app.db
+    m = db.one("SELECT m.*, b.undone bu FROM movements m JOIN batches b ON b.id=m.batch WHERE m.id=?", (mid,))
+    if not m or m["undone"] or m["bu"]:
+        return False
+    names = {r["code"]: ("%s %s" % (r["brand"] or "", r["name"] or "")).strip() for r in app.rows}
+    if not messagebox.askyesno(APP_TITLE, "فقط این ردیف لغو شود؟\n\n%s — %s\n%s\nادج‌شده %s، اویل %s" % (
+            m["code"], names.get(m["code"], ""), (m["note"] or ""), fmt_g(-(m["edged"] or 0)) if m["edged"] else "0",
+            fmt_g(-(m["oil"] or 0)) if m["oil"] else "0")):
+        return False
+    with db.tx("لغو یک ردیف: %s %s (%s)" % (m["code"], m["volume"] or "", KIND_NAMES.get(m["kind"], m["kind"]))) as con:
+        con.execute("UPDATE perfumes SET oil=COALESCE(oil,0)-?, edged=COALESCE(edged,0)-? WHERE code=?",
+                    (m["oil"] or 0, m["edged"] or 0, m["code"]))
+        con.execute("UPDATE movements SET undone=1 WHERE id=?", (mid,))
+        if m["kind"] in ("sale_site", "sale_shop", "sale_manual", "return"):
+            v = str(m["volume"] or "")
+            mm = re.search(r"(\d+)", v)
+            k = size_key(int(mm.group(1)) if mm else None, "Body" in v)
+            sign = -1 if m["kind"] == "return" else 1
+            for mat in material_rows(db):
+                u = mat["use_" + k] if k else None
+                if u:
+                    mat_move(con, m["batch"], mat["id"], u * (m["qty"] or 0) * sign, "لغو ردیف %s" % m["code"])
+        if m["kind"] == "edge":
+            a = alcohol_material(db)
+            if a:
+                ratio = (m["edged"] or 0) / -(m["oil"] or 1) - 1 if m["oil"] else 0
+                if ratio > 0:
+                    mat_move(con, m["batch"], a["id"], -(m["oil"] or 0) * ratio, "لغو ادج %s" % m["code"])
+    app.refresh()
+    return True
+
+
+def duplicate_sales(db):
+    """sale keys that are active more than once (e.g. the same file imported on two computers at the same time)"""
+    return db.q("SELECT m.sale_key, COUNT(*) n, MAX(m.id) last_id FROM movements m JOIN batches b ON b.id=m.batch "
+                "WHERE b.undone=0 AND COALESCE(m.undone,0)=0 AND m.sale_key IS NOT NULL "
+                "GROUP BY m.sale_key HAVING COUNT(*) > 1")
+
+
+def fix_duplicates(app):
+    d = duplicate_sales(app.db)
+    if not d:
+        return
+    if not messagebox.askyesno(APP_TITLE, "%d ردیف فروش دو بار ثبت شده (معمولاً وقتی یک فایل روی دو کامپیوتر هم‌زمان ثبت شود).\n"
+                                          "نسخه‌ی اضافه‌ی این ردیف‌ها لغو شود؟" % len(d)):
+        return
+    with app.db.tx("لغو %d ردیف فروش تکراری" % len(d)) as con:
+        for x in d:
+            ids = [r["id"] for r in con.execute("SELECT m.id FROM movements m JOIN batches b ON b.id=m.batch WHERE m.sale_key=? "
+                                                "AND b.undone=0 AND COALESCE(m.undone,0)=0 ORDER BY m.id", (x["sale_key"],)).fetchall()]
+            for mid in ids[1:]:
+                m = con.execute("SELECT * FROM movements WHERE id=?", (mid,)).fetchone()
+                con.execute("UPDATE perfumes SET oil=COALESCE(oil,0)-?, edged=COALESCE(edged,0)-? WHERE code=?",
+                            (m["oil"] or 0, m["edged"] or 0, m["code"]))
+                con.execute("UPDATE movements SET undone=1 WHERE id=?", (mid,))
+                v = str(m["volume"] or "")
+                mm = re.search(r"(\d+)", v)
+                k = size_key(int(mm.group(1)) if mm else None, "Body" in v)
+                sign = -1 if m["kind"] == "return" else 1
+                for mat in material_rows(app.db):
+                    u = mat["use_" + k] if k else None
+                    if u:
+                        mat_move(con, m["batch"], mat["id"], u * (m["qty"] or 0) * sign, "لغو تکراری %s" % m["code"])
+    app.refresh()
 
 
 # --------------------------------------------------------------------------- stock Excel import
@@ -4321,6 +4974,8 @@ class CountWindow(tk.Toplevel):
 
 # --------------------------------------------------------------------------- sales report
 class SalesReportWindow(tk.Toplevel):
+    CHANNELS = ["همه", "سایت", "حضوری", "دستی"]
+
     def __init__(self, app):
         super().__init__(app)
         self.app, self.db = app, app.db
@@ -4333,25 +4988,34 @@ class SalesReportWindow(tk.Toplevel):
         fb.pack(fill="x")
         fi = ttk.Frame(fb, padding=(10, 8))
         fi.pack(fill="x")
-        t = datetime.date.today()
-        f0 = t - datetime.timedelta(days=30)
         ttk.Label(fi, text="از:").pack(side="right")
-        self.d0 = tk.StringVar(value="%04d/%02d/%02d" % g2j(f0.year, f0.month, f0.day))
-        ttk.Entry(fi, textvariable=self.d0, width=11, justify="center").pack(side="right", padx=(4, 12))
+        self.d0 = tk.StringVar(value=today_j())
+        ttk.Entry(fi, textvariable=self.d0, width=11, justify="center").pack(side="right", padx=(4, 10))
         ttk.Label(fi, text="تا:").pack(side="right")
         self.d1 = tk.StringVar(value=today_j())
-        ttk.Entry(fi, textvariable=self.d1, width=11, justify="center").pack(side="right", padx=(4, 12))
+        ttk.Entry(fi, textvariable=self.d1, width=11, justify="center").pack(side="right", padx=(4, 10))
         ttk.Label(fi, text="کانال:").pack(side="right")
         self.ch = tk.StringVar(value="همه")
-        ttk.Combobox(fi, textvariable=self.ch, state="readonly", width=10, values=["همه", "سایت", "حضوری"],
-                     justify="right").pack(side="right", padx=(4, 12))
-        for d, lbl in ((7, "۷ روز"), (30, "۳۰ روز"), (90, "۹۰ روز")):
+        cb = ttk.Combobox(fi, textvariable=self.ch, state="readonly", width=8, values=self.CHANNELS, justify="right")
+        cb.pack(side="right", padx=(4, 10))
+        cb.bind("<<ComboboxSelected>>", lambda e: self.fill())
+        for d, lbl in ((0, "امروز"), (1, "دیروز"), (7, "۷ روز"), (30, "۳۰ روز"), (90, "۹۰ روز")):
             ttk.Button(fi, text=lbl, style="Small.TButton", command=lambda d=d: self.preset(d)).pack(side="right", padx=2)
         ttk.Button(fi, text="نمایش", style="Accent.TButton", command=self.fill).pack(side="left")
-        ttk.Button(fi, text="خروجی اکسل", command=self.export).pack(side="left", padx=8)
-        cols = [("grams", "گرم", 90), ("bottles", "تعداد کل", 80)] + [("s" + k, lbl, 70) for k, lbl in reversed(SIZE_KEYS)] + \
-               [("name", "عطر", 240), ("code", "کد", 60), ("rank", "#", 40)]
-        self.tv = _card_tree(m, cols, None, height=20, anchors={"name": "e"}, stretch=("name",))
+        ttk.Button(fi, text="خروجی اکسل / چاپ", command=self.export).pack(side="left", padx=8)
+        nb = ttk.Notebook(m)
+        nb.pack(fill="both", expand=True, pady=(10, 0))
+        t1 = ttk.Frame(nb, padding=4)
+        nb.add(t1, text="جمع هر عطر")
+        cols = [("grams", "گرم", 80), ("bottles", "تعداد کل", 75)] + [("s" + k, lbl, 64) for k, lbl in reversed(SIZE_KEYS)] + \
+               [("name", "عطر", 230), ("code", "کد", 56), ("rank", "#", 36)]
+        self.tv = _card_tree(t1, cols, None, anchors={"name": "e"}, stretch=("name",))
+        t2 = ttk.Frame(nb, padding=4)
+        nb.add(t2, text="ریز فروش‌ها (برای تطبیق با فاکتورها)")
+        self.dtv = _card_tree(t2, (("note", "فاکتور / مشتری / توضیح", 220), ("grams", "گرم", 65), ("qty", "تعداد", 55),
+                                   ("vol", "حجم", 70), ("name", "عطر", 230), ("code", "کد", 56), ("chan", "کانال", 90),
+                                   ("date", "تاریخ", 85)), None, anchors={"name": "e", "note": "e", "chan": "e"}, stretch=("name",))
+        self.dtv.tag_configure("ret", foreground=P["err"])
         self.sum = ttk.Label(m, text="", style="App.TLabel")
         self.sum.pack(anchor="e", pady=(6, 0))
         self.fill()
@@ -4359,43 +5023,77 @@ class SalesReportWindow(tk.Toplevel):
 
     def preset(self, d):
         t = datetime.date.today()
-        f0 = t - datetime.timedelta(days=d)
-        self.d0.set("%04d/%02d/%02d" % g2j(f0.year, f0.month, f0.day))
-        self.d1.set(today_j())
+        if d == 0:
+            a = b = t
+        elif d == 1:
+            a = b = t - datetime.timedelta(days=1)
+        else:
+            a, b = t - datetime.timedelta(days=d), t
+        self.d0.set("%04d/%02d/%02d" % g2j(a.year, a.month, a.day))
+        self.d1.set("%04d/%02d/%02d" % g2j(b.year, b.month, b.day))
         self.fill()
 
-    def data(self):
+    @staticmethod
+    def channel_of(m):
+        c = m["channel"] or {"sale_site": "site", "sale_shop": "shop", "sale_manual": "manual"}.get(m["bkind"], "")
+        if c == "site":
+            return "سایت"
+        if c == "shop":
+            return "حضوری"
+        if c.startswith("manual"):
+            return "دستی" + ((": " + c.split(":", 1)[1]) if ":" in c else "")
+        return "—"
+
+    def lines(self):
         a = (parse_jdate(self.d0.get()) or "2000-01-01 00:00:00")[:10] + " 00:00:00"
         b = (parse_jdate(self.d1.get()) or "2100-01-01 00:00:00")[:10] + " 23:59:59"
-        kinds = {"همه": ("sale_site", "sale_shop", "return"), "سایت": ("sale_site",), "حضوری": ("sale_shop", "return")}[self.ch.get()]
-        q = ("SELECT m.code, m.kind, m.qty, m.volume, m.edged, m.batch FROM movements m JOIN batches b ON b.id=m.batch "
-             "WHERE b.undone=0 AND m.ts BETWEEN ? AND ? AND m.kind IN (%s)" % ",".join("?" * len(kinds)))
         names = {r["code"]: ("%s %s" % (r["brand"] or "", r["name"] or "")).strip() for r in self.app.rows}
-        agg = {}
-        for r in self.db.q(q, (a, b) + kinds):
-            d = agg.setdefault(r["code"], {"code": r["code"], "name": names.get(r["code"], ""), "grams": 0.0, "bottles": 0,
-                                           **{"s" + k: 0 for k, _ in SIZE_KEYS}})
-            sign = -1 if r["kind"] == "return" else 1
-            d["grams"] += -(r["edged"] or 0)
-            d["bottles"] += sign * (r["qty"] or 0)
-            v = str(r["volume"] or "")
+        out = []
+        for m in self.db.q("SELECT m.*, b.kind bkind FROM movements m JOIN batches b ON b.id=m.batch WHERE b.undone=0 "
+                           "AND COALESCE(m.undone,0)=0 AND m.ts BETWEEN ? AND ? "
+                           "AND m.kind IN ('sale_site','sale_shop','sale_manual','return') ORDER BY m.ts, m.id", (a, b)):
+            ch = self.channel_of(m)
+            want = self.ch.get()
+            if want != "همه" and not ch.startswith(want):
+                continue
+            v = str(m["volume"] or "")
             mm = re.search(r"(\d+)", v)
             vol = int(mm.group(1)) if mm else None
-            k = size_key(vol, "Body" in v or "بادی" in v)
-            if k:
-                d["s" + k] += sign * (r["qty"] or 0)
+            body = "Body" in v or "بادی" in v
+            sign = -1 if m["kind"] == "return" else 1
+            out.append(dict(m=m, ch=ch, name=names.get(m["code"], ""), vol=vol, body=body, sign=sign,
+                            qty=sign * (m["qty"] or 0), grams=-(m["edged"] or 0), key=size_key(vol, body)))
+        return out
+
+    def data(self, lines=None):
+        agg = {}
+        for x in lines if lines is not None else self.lines():
+            c = x["m"]["code"]
+            d = agg.setdefault(c, {"code": c, "name": x["name"], "grams": 0.0, "bottles": 0.0,
+                                   **{"s" + k: 0.0 for k, _ in SIZE_KEYS}})
+            d["grams"] += x["grams"]
+            d["bottles"] += x["qty"]
+            if x["key"]:
+                d["s" + x["key"]] += x["qty"]
         return sorted(agg.values(), key=lambda d: -d["grams"])
 
     def fill(self):
+        ls = self.lines()
+        rows = self.data(ls)
         self.tv.delete(*self.tv.get_children())
-        rows = self.data()
         for i, d in enumerate(rows, 1):
-            self.tv.insert("", "end", values=[fmt_g(d["grams"]), d["bottles"]] + [d["s" + k] or "" for k, _ in reversed(SIZE_KEYS)] +
-                           [d["name"], d["code"], i])
+            self.tv.insert("", "end", values=[fmt_g(d["grams"]), fmt_g(d["bottles"])] +
+                           [fmt_g(d["s" + k]) if d["s" + k] else "" for k, _ in reversed(SIZE_KEYS)] + [d["name"], d["code"], i])
+        self.dtv.delete(*self.dtv.get_children())
+        for x in ls:
+            m = x["m"]
+            self.dtv.insert("", "end", tags=("ret",) if x["sign"] < 0 else (), values=(
+                m["note"] or m["ref"] or "", fmt_g(x["grams"]), fmt_g(x["qty"]), vol_text(x["vol"], x["body"]), x["name"],
+                m["code"], ("برگشت — " if x["sign"] < 0 else "") + x["ch"], jdate(m["ts"])))
         tot = {k: sum(d["s" + k] for d in rows) for k, _ in SIZE_KEYS}
-        self.sum.configure(text="%d عطر   ·   %s گرم   ·   %d شیشه (%s)" % (
-            len(rows), fmt_g(sum(d["grams"] for d in rows)), sum(d["bottles"] for d in rows),
-            "، ".join("%s: %d" % (lbl, tot[k]) for k, lbl in SIZE_KEYS if tot[k])))
+        self.sum.configure(text="%d عطر   ·   %d ردیف   ·   %s گرم   ·   %s شیشه (%s)" % (
+            len(rows), len(ls), fmt_g(sum(d["grams"] for d in rows)), fmt_g(sum(d["bottles"] for d in rows)),
+            "، ".join("%s: %s" % (lbl, fmt_g(tot[k])) for k, lbl in SIZE_KEYS if tot[k])))
 
     def export(self):
         p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
@@ -4404,14 +5102,23 @@ class SalesReportWindow(tk.Toplevel):
         if not p:
             return
         import openpyxl
+        ls = self.lines()
         wb = openpyxl.Workbook()
         ws = wb.active
-        ws.title = "گزارش فروش"
+        ws.title = "جمع هر عطر"
         ws.append(["گزارش فروش از %s تا %s — کانال: %s" % (self.d0.get(), self.d1.get(), self.ch.get())])
         ws.append(["رتبه", "کد", "عطر"] + [lbl for _, lbl in SIZE_KEYS] + ["تعداد کل", "گرم"])
-        for i, d in enumerate(self.data(), 1):
-            ws.append([i, d["code"], d["name"]] + [d["s" + k] for k, _ in SIZE_KEYS] + [d["bottles"], round(d["grams"], 1)])
+        for i, d in enumerate(self.data(ls), 1):
+            ws.append([i, d["code"], d["name"]] + [d["s" + k] or None for k, _ in SIZE_KEYS] + [d["bottles"], round(d["grams"], 1)])
         _xl_style(ws, 2, 3 + len(SIZE_KEYS) + 2, [6, 8, 36] + [9] * len(SIZE_KEYS) + [10, 10])
+        ws2 = wb.create_sheet("ریز فروش‌ها")
+        ws2.append(["✓", "تاریخ", "کانال", "کد", "عطر", "حجم", "تعداد", "گرم", "فاکتور / مشتری / توضیح"])
+        for x in ls:
+            m = x["m"]
+            ws2.append(["☐", jdate(m["ts"]), ("برگشت — " if x["sign"] < 0 else "") + x["ch"], m["code"], x["name"],
+                        vol_text(x["vol"], x["body"]), x["qty"], round(x["grams"], 1), m["note"] or m["ref"] or ""])
+        _xl_style(ws2, 1, 9, [4, 11, 16, 8, 34, 10, 7, 8, 32])
+        ws2.print_options.gridLines = True
         wb.save(p)
         L.open_path(p)
 
