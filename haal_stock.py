@@ -26,7 +26,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "3.0"
+VERSION = "3.0.1"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -1508,6 +1508,8 @@ class App(tk.Tk):
             return self.toast("دسترسی به این بخش را ندارید")
         if key in ("home", "stock"):
             return self.show_section(key)
+        if key == "import_stock":
+            return self.import_stock() if self.can("count") else self.toast("دسترسی به این بخش را ندارید")
         self.OPENERS[key](self)
 
     def hide_all(self):
@@ -1561,7 +1563,7 @@ class App(tk.Tk):
                ("سفارش به ساپلایر", "planner"), ("سفارش‌های در راه", "orders"), ("انبارگردانی", "count"),
                ("مواد اولیه", "materials"), ("گزارش فروش", "report"), ("گزارش فعالیت", "activity"),
                ("تاریخچه‌ی ثبت‌ها", "history"), ("تگ‌ها", "tags"), ("ساپلایرها", "suppliers"), ("تنظیمات", "settings"),
-               ("کاربران", "users"), ("امروز", "home"), ("موجودی", "stock"))
+               ("کاربران", "users"), ("امروز", "home"), ("موجودی", "stock"), ("ورود اکسل موجودی", "import_stock"))
 
     def palette_labels(self):
         perms = {k: p for _, _, k, p in self.NAV}
@@ -2153,6 +2155,9 @@ class StockSection(tk.Frame):
         self.menu_cols = ttk.Menubutton(vb, text="ستون‌ها", direction="below")
         self.menu_cols.pack(side="left")
         ttk.Button(vb, text="خروجی اکسل", command=app.export_excel).pack(side="left", padx=6)
+        if app.can("count"):
+            ttk.Button(vb, text="ورود اکسل موجودی", command=app.import_stock).pack(side="left")
+            ttk.Button(vb, text="فرمت اکسل موجودی", command=add_template_button(app)).pack(side="left", padx=6)
         # filters
         fc = tk.Frame(self, bg=W, highlightbackground=P["beige"], highlightthickness=1)
         fc.pack(fill="x", padx=18, pady=(8, 0))
@@ -7183,6 +7188,8 @@ class CountWindow(Page):
         bar.pack(fill="x", pady=(10, 0))
         ttk.Button(bar, text="ثبت انبارگردانی", style="Accent.TButton", command=self.apply).pack(side="left")
         ttk.Button(bar, text="برگه‌ی شمارش (اکسل)", command=self.sheet).pack(side="left", padx=8)
+        ttk.Button(bar, text="ورود اکسل موجودی…", command=app.import_stock).pack(side="left")
+        ttk.Button(bar, text="فرمت اکسل موجودی", command=add_template_button(app)).pack(side="left", padx=8)
         self.sum = ttk.Label(bar, text="", style="App.TLabel")
         self.sum.pack(side="right")
         self.fill()
