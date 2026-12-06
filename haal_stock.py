@@ -26,7 +26,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "3.0.1"
+VERSION = "3.1"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -1330,6 +1330,7 @@ class App(tk.Tk):
         ("خرید", "سفارش به ساپلایر", "planner", "orders"),
         ("خرید", "سفارش‌های در راه", "orders", "orders"),
         ("انبار", "انبارگردانی", "count", "count"),
+        ("انبار", "ورود و خروج با اکسل", "bulk", "count"),
         ("انبار", "مواد اولیه و ملزومات", "materials", "materials"),
         ("گزارش‌ها", "گزارش فروش", "report", "reports"),
         ("گزارش‌ها", "گزارش فعالیت کاربران", "activity", "reports"),
@@ -1499,7 +1500,7 @@ class App(tk.Tk):
         "report": lambda app: SalesReportWindow(app), "activity": lambda app: ActivityWindow(app),
         "history": lambda app: HistoryWindow(app), "tags": lambda app: TagsWindow(app),
         "suppliers": lambda app: SuppliersWindow(app), "users": lambda app: UsersPage(app),
-        "settings": lambda app: SettingsDialog(app),
+        "settings": lambda app: SettingsDialog(app), "bulk": lambda app: BulkExcelPage(app),
     }
 
     def nav(self, key):
@@ -1563,7 +1564,8 @@ class App(tk.Tk):
                ("سفارش به ساپلایر", "planner"), ("سفارش‌های در راه", "orders"), ("انبارگردانی", "count"),
                ("مواد اولیه", "materials"), ("گزارش فروش", "report"), ("گزارش فعالیت", "activity"),
                ("تاریخچه‌ی ثبت‌ها", "history"), ("تگ‌ها", "tags"), ("ساپلایرها", "suppliers"), ("تنظیمات", "settings"),
-               ("کاربران", "users"), ("امروز", "home"), ("موجودی", "stock"), ("ورود اکسل موجودی", "import_stock"))
+               ("کاربران", "users"), ("امروز", "home"), ("موجودی", "stock"), ("ورود اکسل موجودی", "import_stock"),
+               ("ورود و خروج گروهی با اکسل", "bulk"), ("ادج گروهی با اکسل", "bulk"))
 
     def palette_labels(self):
         perms = {k: p for _, _, k, p in self.NAV}
@@ -1599,7 +1601,8 @@ class App(tk.Tk):
 
     def undo_from_toast(self, bid):
         self.toast_bar.pack_forget()
-        if undo_batch(self, bid, confirm=False):
+        ok = [undo_batch(self, b, confirm=False) for b in (bid if isinstance(bid, (list, tuple)) else [bid])]
+        if any(ok):
             self.toast("✓ لغو شد")
 
     def last_batch(self):
@@ -1784,7 +1787,8 @@ PAGE_KEYS = {"SalesStartPage": "sales", "SalesImportWindow": "sales", "ManualSal
              "EdgeEntryWindow": "edge", "EdgePlanWindow": "edge", "ReceiveWindow": "receive", "OrderPlanner": "planner",
              "OrdersWindow": "orders", "CountWindow": "count", "MaterialsWindow": "materials",
              "SalesReportWindow": "report", "ActivityWindow": "activity", "HistoryWindow": "history",
-             "TagsWindow": "tags", "SuppliersWindow": "suppliers", "UsersPage": "users", "SettingsDialog": "settings"}
+             "TagsWindow": "tags", "SuppliersWindow": "suppliers", "UsersPage": "users", "SettingsDialog": "settings",
+             "BulkExcelPage": "bulk"}
 
 
 class Page(tk.Frame):
@@ -3056,6 +3060,400 @@ def enable_dnd(app, widget, callback):
         return True
     except Exception:
         return False
+
+
+# --------------------------------------------------------------------------- bulk in/out with one Excel sheet
+BULK_OPS = (("edge", "ادج", "edge", "گرم اویلی که ادج شد"),
+            ("oil_in", "ورود اویل", "receive", "گرم؛ قیمت و ساپلایر اختیاری"),
+            ("edged_in", "ورود ادج‌شده", "receive", "گرم عطر آماده"),
+            ("mat_in", "ورود ماده اولیه", "receive", "اسم ماده در ستون «کد / کالا»؛ مقدار به واحد خود ماده"),
+            ("oil_out", "خروج اویل", "count", "گرم (ضایعات، مصرف، انتقال…)؛ دلیل را در «توضیح» بنویسید"),
+            ("edged_out", "خروج ادج‌شده", "count", "گرم"),
+            ("mat_out", "خروج ماده اولیه", "count", "به واحد خود ماده"),
+            ("sale", "فروش", "manual", "تعداد شیشه؛ ستون «حجم» لازم است"),
+            ("return", "برگشت از فروش", "manual", "تعداد شیشه؛ ستون «حجم» لازم است"))
+BULK_NAME = {k: n for k, n, _, _ in BULK_OPS}
+BULK_PERM = {k: p for k, _, p, _ in BULK_OPS}
+BULK_HEAD = ["کد / کالا", "اسم (فقط برای خواندن)", "عملیات", "مقدار", "حجم (برای فروش)", "قیمت واحد", "ساپلایر", "توضیح"]
+
+
+def bulk_op(text):
+    """free text in the «عملیات» column -> op key"""
+    t = re.sub(r"[\s‌_\-]+", "", str(text or "")).replace("ي", "ی").replace("ك", "ک")
+    if not t:
+        return None
+    if "برگشت" in t or "مرجوع" in t:
+        return "return"
+    if "فروش" in t:
+        return "sale"
+    mat = "ماده" in t or "ملزوم" in t
+    if any(w in t for w in ("ورود", "خرید", "اضافه")):
+        return "mat_in" if mat else ("edged_in" if ("ادج" in t or "آماده" in t) else "oil_in")
+    if any(w in t for w in ("خروج", "ضایعات", "مصرف", "کسر", "کم")):
+        return "mat_out" if mat else ("edged_out" if ("ادج" in t or "آماده" in t) else "oil_out")
+    if "ادج" in t:
+        return "edge"
+    return None
+
+
+def parse_volume(text):
+    """«30», «۳۰ میل», «بادی 80», «Body 150» -> (volume, body) or None"""
+    t = str(text or "").strip()
+    if not t:
+        return None
+    v = num(re.sub(r"[^\d۰-۹٠-٩.]", "", t.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))))
+    if not v:
+        return None
+    v = int(v)
+    body = "بادی" in t or "body" in t.lower() or v in (80, 150)
+    if body and v not in (80, 150):
+        return None
+    if not body and v not in (10, 30, 50, 100):
+        return None
+    return v, body
+
+
+def write_bulk_template(app, path, all_perfumes=False, op_default=""):
+    import openpyxl
+    from openpyxl.worksheet.datavalidation import DataValidation
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "ورود و خروج"
+    ws.sheet_view.rightToLeft = True
+    ws.append(BULK_HEAD)
+    if all_perfumes:
+        for r in sorted([x for x in app.rows if x["active"]], key=lambda r: code_key(r["code"])):
+            ws.append([int(r["code"]) if str(r["code"]).isdigit() else r["code"],
+                       ("%s %s" % (r["brand"] or "", r["name"] or "")).strip(), op_default or None])
+    else:
+        ws.append([24, "(نمونه)", "ادج", 200])
+        ws.append([24, "(نمونه)", "ورود اویل", 500, None, 1500, "اسم ساپلایر"])
+        ws.append(["والف ۵۰", "(نمونه)", "ورود ماده اولیه", 300])
+        ws.append([24, "(نمونه)", "فروش", 2, "۳۰ میل", None, None, "نمایشگاه"])
+        ws.append([24, "(نمونه)", "خروج اویل", 15, None, None, None, "ضایعات"])
+    n = max(ws.max_row, 2000)
+    dv = DataValidation(type="list", formula1='"%s"' % ",".join(n for _, n, _, _ in BULK_OPS), allow_blank=True)
+    dv2 = DataValidation(type="list", formula1='"۱۰ میل,۳۰ میل,۵۰ میل,۱۰۰ میل,بادی ۸۰,بادی ۱۵۰"', allow_blank=True)
+    ws.add_data_validation(dv)
+    ws.add_data_validation(dv2)
+    dv.add("C2:C%d" % n)
+    dv2.add("E2:E%d" % n)
+    _xl_style(ws, 1, len(BULK_HEAD), [12, 34, 18, 10, 16, 12, 16, 24])
+    ws.freeze_panes = "A2"
+    wi = wb.create_sheet("راهنما")
+    wi.sheet_view.rightToLeft = True
+    wi.append(["عملیات", "ستون «مقدار»"])
+    for _, name, _, help_ in BULK_OPS:
+        wi.append([name, help_])
+    wi.append([])
+    for line in ("هر ردیف یک کار است. ردیفی که «مقدار» آن خالی یا صفر باشد نادیده گرفته می‌شود.",
+                 "اگر «عملیات» خالی باشد، عملیاتی که موقع ورود در برنامه انتخاب می‌کنید به کار می‌رود.",
+                 "ستون «اسم» فقط برای راحتی خواندن است؛ برنامه از «کد / کالا» استفاده می‌کند.",
+                 "قبل از ثبت، برنامه همه‌ی ردیف‌ها و موجودی قبل و بعد را نشان می‌دهد؛ ردیف‌های اشتباه ثبت نمی‌شوند.",
+                 "بعد از ثبت، همه‌ی فایل با یک «لغو» برمی‌گردد (یا از «تاریخچه‌ی ثبت‌ها»)."):
+        wi.append([line])
+    wi.column_dimensions["A"].width = 22
+    wi.column_dimensions["B"].width = 90
+    wb.save(path)
+
+
+def parse_bulk(app, path, default_op=None):
+    """Excel -> (lines, errors). Each line: op, code / mat, qty, vol, price, supplier, note, row(line no.)"""
+    rows = read_table(path)
+    hi, h = find_header(rows, ["مقدار"])
+    if hi is None:
+        raise ValueError("ستون «مقدار» پیدا نشد. از «فرمت اکسل» برنامه استفاده کنید.")
+    ci = col(h, "کد / کالا", "کد عطر", "کد", "کالا")
+    co, cq, cv = col(h, "عملیات", "نوع"), col(h, "مقدار", "اویل (گرم)", "اویل"), col(h, "حجم")
+    cp, cs, cn = col(h, "قیمت"), col(h, "ساپلایر"), col(h, "توضیح")
+    if ci is None:
+        raise ValueError("ستون «کد / کالا» پیدا نشد.")
+    perf = {r["code"]: r for r in app.rows}
+    mats = {L.norm_search(m["name"]): m for m in material_rows(app.db)}
+    lines, errors = [], []
+    for i, r in enumerate(rows[hi + 1:], start=hi + 2):
+        g = lambda c: (r[c] if c is not None and c < len(r) else None)
+        raw_item, q = g(ci), num(g(cq))
+        if raw_item in (None, "") or not q:
+            continue
+        op_txt = g(co)
+        op = bulk_op(op_txt) if op_txt not in (None, "") else default_op
+        ln = {"row": i, "op": op, "qty": q, "price": num(g(cp)), "supplier": str(g(cs) or "").strip(),
+              "note": str(g(cn) or "").strip(), "err": None, "code": None, "mat": None, "vol": None}
+        if not op:
+            ln["err"] = "عملیات «%s» شناخته نشد" % (op_txt or "")
+        elif q < 0:
+            ln["err"] = "مقدار منفی است؛ برای کم کردن از «خروج…» استفاده کنید"
+        elif not app.can(BULK_PERM[op]):
+            ln["err"] = "اجازه‌ی «%s» را ندارید" % BULK_NAME[op]
+        elif op in ("mat_in", "mat_out"):
+            m = mats.get(L.norm_search(str(raw_item).replace("ماده:", "")))
+            if m:
+                ln["mat"] = m
+            else:
+                ln["err"] = "ماده‌ی «%s» در «مواد اولیه» تعریف نشده" % raw_item
+        else:
+            code = clean_code(raw_item)
+            if code not in perf:
+                ln["err"] = "کد «%s» در برنامه نیست" % raw_item
+            else:
+                ln["code"] = code
+                if op in ("sale", "return"):
+                    ln["vol"] = parse_volume(g(cv))
+                    if not ln["vol"]:
+                        ln["err"] = "حجم «%s» درست نیست (۱۰/۳۰/۵۰/۱۰۰ میل یا بادی ۸۰/۱۵۰)" % (g(cv) or "")
+                    elif q != int(q):
+                        ln["err"] = "تعداد شیشه باید عدد صحیح باشد"
+        (errors if ln["err"] else lines).append(ln)
+    return lines, errors
+
+
+def bulk_effects(app, lines):
+    """grams of oil/edged per perfume and units per material each line causes"""
+    db = app.db
+    perf = {r["code"]: r for r in app.rows}
+    mats_active = [m for m in material_rows(db) if m["active"]]
+    alc = [a for a in [alcohol_material(db)] if a]
+    for ln in lines:
+        op, q = ln["op"], ln["qty"]
+        d = {"oil": 0.0, "edged": 0.0, "mats": {}}
+        if op == "edge":
+            r = perf[ln["code"]]
+            d["oil"], d["edged"] = -q, q * (1 + r["ratio"])
+            if alc:
+                d["mats"][alc[0]["id"]] = -q * r["ratio"]
+        elif op == "oil_in":
+            d["oil"] = q
+        elif op == "edged_in":
+            d["edged"] = q
+        elif op == "oil_out":
+            d["oil"] = -q
+        elif op == "edged_out":
+            d["edged"] = -q
+        elif op == "mat_in":
+            d["mats"][ln["mat"]["id"]] = q
+        elif op == "mat_out":
+            d["mats"][ln["mat"]["id"]] = -q
+        else:
+            sign = -1 if op == "return" else 1
+            vol, body = ln["vol"]
+            d["edged"] = -db.usage(perf[ln["code"]], vol, body) * q * sign
+            k = size_key(vol, body)
+            for m in mats_active:
+                u = m["use_" + k] if k else None
+                if u:
+                    d["mats"][m["id"]] = -u * q * sign
+        ln["fx"] = d
+    return lines
+
+
+class BulkExcelPage(Page):
+    """one Excel sheet for many ins and outs at once: edging, receiving, outs/waste, sales, materials"""
+    KEY = "bulk"
+
+    def __init__(self, app, default_op=None):
+        super().__init__(app)
+        self.app, self.db = app, app.db
+        self.title("ورود و خروج گروهی با اکسل")
+        self.lines, self.errors, self.path = [], [], None
+        m = ttk.Frame(self, padding=14, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        c1 = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        c1.pack(fill="x")
+        i1 = tk.Frame(c1, bg=P["white"])
+        i1.pack(fill="x", padx=14, pady=10)
+        tk.Label(i1, text="۱) فرمت اکسل را بگیرید و پر کنید", bg=P["white"], fg=P["brown"], font=app.F["head"]).pack(anchor="e")
+        tk.Label(i1, text="هر ردیف: کد عطر (یا اسم ماده)، عملیات (ادج، ورود اویل، ورود ادج‌شده، ورود/خروج ماده اولیه، "
+                          "خروج اویل/ادج‌شده، فروش، برگشت از فروش) و مقدار. توضیح هر ستون در برگه‌ی «راهنما»ی فایل هست.",
+                 bg=P["white"], fg=P["muted"], font=app.F["small"], wraplength=1000, justify="right").pack(anchor="e")
+        bb = tk.Frame(i1, bg=P["white"])
+        bb.pack(anchor="e", pady=(8, 0))
+        ttk.Button(bb, text="فرمت خالی (با نمونه)", command=lambda: self.template(False)).pack(side="right")
+        ttk.Button(bb, text="فرمت با همه‌ی عطرها", command=lambda: self.template(True)).pack(side="right", padx=6)
+        tk.Label(bb, text="عملیات پیش‌فرض ستون خالی:", bg=P["white"], fg=P["brown"], font=app.F["small"]).pack(side="right", padx=(16, 4))
+        self.op = tk.StringVar(value=BULK_NAME.get(default_op, "ادج"))
+        ttk.Combobox(bb, textvariable=self.op, values=[n for _, n, _, _ in BULK_OPS], state="readonly", width=16,
+                     justify="right").pack(side="right")
+        c2 = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        c2.pack(fill="both", expand=True, pady=(10, 0))
+        i2 = tk.Frame(c2, bg=P["white"])
+        i2.pack(fill="both", expand=True, padx=14, pady=10)
+        hb = tk.Frame(i2, bg=P["white"])
+        hb.pack(fill="x")
+        tk.Label(hb, text="۲) فایل پرشده را وارد کنید و بررسی کنید", bg=P["white"], fg=P["brown"], font=app.F["head"]).pack(side="right")
+        ttk.Button(hb, text="انتخاب فایل اکسل…", style="Accent.TButton", command=self.pick).pack(side="left")
+        self.drop = tk.Label(i2, text="یا فایل را اینجا بکشید و رها کنید", bg=P["app"], fg=P["muted"], font=app.F["small"],
+                             relief="groove", bd=1)
+        if enable_dnd(app, self.drop, lambda ps: self.load(ps[0])):
+            self.drop.pack(fill="x", pady=(6, 0), ipady=6)
+        self.info = tk.Label(i2, text="", bg=P["white"], fg=P["brown"], font=app.F["base"], justify="right", anchor="e")
+        self.info.pack(fill="x", pady=(6, 0))
+        self.tv = _card_tree(i2, (("note", "توضیح / خطا", 260), ("after", "بعد", 90), ("before", "قبل", 90),
+                                  ("what", "موجودی", 80), ("qty", "مقدار", 80), ("op", "عملیات", 120),
+                                  ("name", "عطر / کالا", 230), ("row", "ردیف", 50)), None, height=14,
+                             anchors={"name": "e", "note": "e", "op": "e"}, stretch=("name", "note"))
+        self.tv.tag_configure("err", background=P["err_bg"], foreground=P["err"])
+        self.tv.tag_configure("neg", foreground=P["err"])
+        bar = ttk.Frame(m, style="App.TFrame")
+        bar.pack(fill="x", pady=(10, 0))
+        self.ok_btn = ttk.Button(bar, text="ثبت همه", style="Accent.TButton", command=self.apply, state="disabled")
+        self.ok_btn.pack(side="left")
+        ttk.Button(bar, text="انصراف", command=self.destroy).pack(side="left", padx=8)
+        ttk.Button(bar, text="دوباره خواندن فایل", command=lambda: self.path and self.load(self.path)).pack(side="left")
+
+    def default_op(self):
+        return {n: k for k, n, _, _ in BULK_OPS}.get(self.op.get())
+
+    def template(self, full):
+        p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                         initialfile="ورود-خروج-گروهی-%s.xlsx" % today_j().replace("/", "-"),
+                                         filetypes=[("Excel", "*.xlsx")])
+        if not p:
+            return
+        try:
+            write_bulk_template(self.app, p, full, self.op.get() if full else "")
+        except Exception as e:
+            return messagebox.showerror(self.title(), "ساخت فایل ممکن نشد:\n%s" % e, parent=self)
+        L.open_path(p)
+
+    def pick(self):
+        p = filedialog.askopenfilename(parent=self, filetypes=[("Excel", "*.xlsx *.xls *.csv"), ("همه", "*.*")])
+        if p:
+            self.load(p)
+
+    def load(self, path):
+        self.path = path
+        try:
+            self.lines, self.errors = parse_bulk(self.app, path, self.default_op())
+        except Exception as e:
+            self.lines, self.errors = [], []
+            self.fill()
+            return messagebox.showerror(self.title(), "خواندن فایل ممکن نشد:\n%s" % e, parent=self)
+        bulk_effects(self.app, self.lines)
+        self.fill()
+
+    def fill(self):
+        tv = self.tv
+        tv.delete(*tv.get_children())
+        perf = {r["code"]: r for r in self.app.rows}
+        mats = {m["id"]: m for m in material_rows(self.db)}
+        run = {}
+        neg = set()
+
+        def name_of(ln):
+            if ln.get("mat"):
+                return "ماده: " + ln["mat"]["name"]
+            r = perf.get(ln["code"])
+            return "%s — %s" % (ln["code"], ("%s %s" % (r["brand"] or "", r["name"] or "")).strip()) if r else ln["code"]
+        for ln in self.lines:
+            fx = ln["fx"]
+            parts = []
+            if ln["code"]:
+                for k, lbl in (("oil", "اویل"), ("edged", "ادج‌شده")):
+                    if fx[k]:
+                        key = (ln["code"], k)
+                        b = run.get(key, perf[ln["code"]][k] or 0)
+                        run[key] = b + fx[k]
+                        parts.append((lbl, b, run[key]))
+            for mid, dq in fx["mats"].items():
+                if ln["op"] in ("mat_in", "mat_out"):
+                    key = ("M", mid)
+                    b = run.get(key, mats[mid]["stock"] or 0)
+                    run[key] = b + dq
+                    parts.append(("واحد", b, run[key]))
+                else:
+                    run[("M", mid)] = run.get(("M", mid), mats[mid]["stock"] or 0) + dq
+            vol = (" · " + vol_text(*ln["vol"])) if ln.get("vol") else ""
+            for j, (lbl, b, a) in enumerate(parts or [("", None, None)]):
+                bad = a is not None and a < -1e-9
+                if bad:
+                    neg.add(name_of(ln))
+                tv.insert("", "end", tags=("neg",) if bad else (), values=(
+                    (ln["note"] if j == 0 else ""), fmt_g(a) if a is not None else "", fmt_g(b) if b is not None else "", lbl,
+                    (fmt_g(ln["qty"]) + vol) if j == 0 else "", BULK_NAME[ln["op"]] if j == 0 else "",
+                    name_of(ln) if j == 0 else "", ln["row"] if j == 0 else ""))
+        for ln in self.errors:
+            tv.insert("", 0, tags=("err",), values=("✕ " + ln["err"], "", "", "", fmt_g(ln["qty"]),
+                                                    BULK_NAME.get(ln["op"], "؟"), "", ln["row"]))
+        cnt = {}
+        for ln in self.lines:
+            cnt[ln["op"]] = cnt.get(ln["op"], 0) + 1
+        txt = ""
+        if self.path:
+            txt = "%s — %d ردیف آماده: %s" % (os.path.basename(self.path), len(self.lines),
+                                             "، ".join("%s %d" % (BULK_NAME[k], n) for k, n in cnt.items()) or "هیچ")
+            if self.errors:
+                txt += "\n✕ %d ردیف خطا دارد و ثبت نمی‌شود (بالای جدول، قرمز). فایل را درست کنید و «دوباره خواندن فایل» را بزنید." % len(self.errors)
+            if neg:
+                txt += "\n⚠ موجودی %d قلم منفی می‌شود (قرمز)." % len(neg)
+        self.info.configure(text=txt, fg=P["err"] if self.errors else P["brown"])
+        self.neg = neg
+        self.ok_btn.configure(state="normal" if self.lines else "disabled",
+                              text=("ثبت %d ردیف" % len(self.lines)) if self.lines else "ثبت همه")
+
+    def apply(self):
+        if not self.lines:
+            return
+        if self.errors and not messagebox.askyesno(self.title(), "%d ردیف خطا دارد و ثبت نمی‌شود.\nبقیه (%d ردیف) ثبت شوند؟" % (
+                len(self.errors), len(self.lines)), parent=self):
+            return
+        if self.neg and not messagebox.askyesno(self.title(), "موجودی این‌ها منفی می‌شود:\n%s\n\nباز هم ثبت شود؟" % "\n".join(
+                sorted(self.neg)[:15]), parent=self):
+            return
+        app, db = self.app, self.db
+        perf = {r["code"]: r for r in app.rows}
+        fam = {"edge": "edge", "oil_in": "receive", "edged_in": "receive", "mat_in": "receive",
+               "oil_out": "adjust", "edged_out": "adjust", "mat_out": "adjust", "sale": "sale_manual", "return": "sale_manual"}
+        fname = os.path.basename(self.path or "")
+        groups = {}
+        for ln in self.lines:
+            groups.setdefault(fam[ln["op"]], []).append(ln)
+        bids = []
+        with db.tx("ورود و خروج گروهی از اکسل «%s»: %s" % (fname, "، ".join(
+                "%s %d" % (KIND_NAMES.get(k, k), len(v)) for k, v in groups.items()))) as con:
+            for kind, lns in groups.items():
+                b = app.new_batch(con, kind, len(lns), file_name=fname, note="اکسل گروهی")
+                bids.append(b)
+                for ln in lns:
+                    op, q, note = ln["op"], ln["qty"], ln["note"]
+                    if op == "edge":
+                        r = perf[ln["code"]]
+                        app.move(con, b, "edge", ln["code"], oil=-q, edged=q * (1 + r["ratio"]),
+                                 note=("اکسل گروهی — نسبت الکل %s %s" % (r["ratio"], note)).strip())
+                        edge_alcohol(db, con, b, q, r["ratio"], "الکل ادج %s" % ln["code"])
+                    elif op in ("oil_in", "edged_in"):
+                        sid = supplier_id(con, ln["supplier"]) if ln["supplier"] else None
+                        if op == "oil_in":
+                            app.move(con, b, "purchase", ln["code"], oil=q, note=("اکسل گروهی " + note).strip())
+                        else:
+                            app.move(con, b, "edged_in", ln["code"], edged=q, note=("اکسل گروهی " + note).strip())
+                        if sid and not perf[ln["code"]].get("supplier_id"):
+                            con.execute("UPDATE perfumes SET supplier_id=? WHERE code=?", (sid, ln["code"]))
+                        if ln["price"]:
+                            con.execute("INSERT INTO prices(id, code, supplier_id, price, date, note) VALUES(?,?,?,?,?,?)",
+                                        (new_id(), ln["code"], sid, ln["price"], now_iso(), "batch:" + b))
+                    elif op == "mat_in":
+                        sid = supplier_id(con, ln["supplier"]) if ln["supplier"] else None
+                        mat_move(con, b, ln["mat"]["id"], q, ("اکسل گروهی " + note).strip())
+                        if ln["price"]:
+                            con.execute("INSERT INTO prices(id, code, supplier_id, price, date, note) VALUES(?,?,?,?,?,?)",
+                                        (new_id(), "M:" + ln["mat"]["id"], sid, ln["price"], now_iso(), "batch:" + b))
+                    elif op in ("oil_out", "edged_out"):
+                        app.move(con, b, "adjust", ln["code"], oil=-q if op == "oil_out" else 0.0,
+                                 edged=-q if op == "edged_out" else 0.0, note=("خروج گروهی — " + (note or "بدون توضیح")))
+                    elif op == "mat_out":
+                        mat_move(con, b, ln["mat"]["id"], -q, "خروج گروهی — " + (note or "بدون توضیح"))
+                    else:
+                        vol, body = ln["vol"]
+                        chan = note or "اکسل گروهی"
+                        app.move(con, b, op if op == "return" else "sale_manual", ln["code"], edged=ln["fx"]["edged"], qty=int(q),
+                                 volume=vol_store(vol, body), note=chan, channel="manual:" + chan)
+                        for mid, dq in ln["fx"]["mats"].items():
+                            mat_move(con, b, mid, dq, "فروش (اکسل گروهی)")
+        n = len(self.lines)
+        self.destroy()
+        app.refresh()
+        app.toast("✓ %d ردیف از اکسل ثبت شد" % n, bids)
 
 
 # --------------------------------------------------------------------------- Excel export
@@ -5143,6 +5541,7 @@ class ManualSaleWindow(Page):
         ttk.Button(bar, text="ثبت و کم کردن از موجودی", style="Accent.TButton", command=self.apply).pack(side="left")
         ttk.Button(bar, text="انصراف", command=self.destroy).pack(side="left", padx=8)
         ttk.Button(bar, text="حذف ردیف", command=self.remove).pack(side="right")
+        ttk.Button(bar, text="فروش گروهی از اکسل…", command=lambda: BulkExcelPage(app, default_op="sale")).pack(side="right", padx=8)
         fit_geometry(self, 1000, 560, 60, 40)
         self.cb.focus_set()
         r = {x["code"]: x for x in app.rows}.get(prefill) if prefill else None
@@ -5937,6 +6336,8 @@ class ReceiveWindow(Page):
         ttk.Button(bar, text="حذف ردیف", command=self.remove).pack(side="right")
         ttk.Button(bar, text="از فایل اکسل…", command=self.from_excel).pack(side="right", padx=8)
         ttk.Button(bar, text="فرمت اکسل ورود کالا", command=self.template).pack(side="right")
+        ttk.Button(bar, text="ورود و خروج گروهی (اکسل)…", command=lambda: BulkExcelPage(app, default_op="oil_in")).pack(
+            side="right", padx=8)
         self.sum = ttk.Label(m, text="", style="App.TLabel")
         self.sum.pack(anchor="e", pady=(6, 0))
         for ln in lines or []:
@@ -6358,6 +6759,7 @@ class EdgeEntryWindow(Page):
         ttk.Button(bar, text="ثبت همه", style="Accent.TButton", command=self.apply).pack(side="left")
         ttk.Button(bar, text="انصراف", command=self.destroy).pack(side="left", padx=8)
         ttk.Button(bar, text="لیست برای کارگاه (اکسل)", command=self.export).pack(side="left", padx=8)
+        ttk.Button(bar, text="ادج گروهی از اکسل…", command=lambda: BulkExcelPage(app, default_op="edge")).pack(side="left")
         ttk.Button(bar, text="حذف ردیف", command=self.remove).pack(side="right")
         n = len(edge_candidates(app))
         self.sug_btn = ttk.Button(bar, text="+ پیشنهادهای برنامه (%d عطر)" % n, command=self.add_suggestions)
@@ -6394,12 +6796,14 @@ class EdgeEntryWindow(Page):
         ws = wb.active
         ws.title = "لیست ادج"
         ws.append(["لیست ادج — %s" % today_j()])
-        ws.append(["✓", "کد", "عطر", "اویل (گرم)", "الکل (گرم)", "جمع (گرم)"])
+        ws.append(["✓", "کد", "عطر", "عملیات", "مقدار (اویل، گرم)", "الکل (گرم)", "جمع (گرم)"])
         for ln in sorted(self.lines, key=lambda ln: code_key(ln["code"])):
             r = self.perf[ln["code"]]
-            ws.append(["☐", r["code"], ("%s %s" % (r["brand"] or "", r["name"] or "")).strip(), ln["oil"],
+            ws.append(["☐", r["code"], ("%s %s" % (r["brand"] or "", r["name"] or "")).strip(), "ادج", ln["oil"],
                        round(ln["oil"] * r["ratio"], 1), round(ln["oil"] * (1 + r["ratio"]), 1)])
-        _xl_style(ws, 2, 6, [5, 8, 40, 12, 12, 12])
+        _xl_style(ws, 2, 7, [5, 8, 40, 10, 16, 12, 12])
+        ws.append([])
+        ws.append(["", "", "کارگاه: اگر مقدار دیگری ادج شد عدد «مقدار» را عوض کنید؛ بعد این فایل را از «ادج گروهی از اکسل» وارد کنید."])
         ws.print_options.gridLines = True
         wb.save(p)
         L.open_path(p)
