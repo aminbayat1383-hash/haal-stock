@@ -27,7 +27,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "3.2"
+VERSION = "3.2.1"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -2784,16 +2784,23 @@ class LoginDialog(tk.Toplevel):
         if first:
             fields.append(("pw2", "تکرار رمز:", "", "•"))
         self.ents = {}
+        names = [] if first else [u["name"] for u in app.db.q("SELECT name FROM users WHERE COALESCE(active,1)=1 "
+                                                              "ORDER BY CASE role WHEN 'admin' THEN 0 ELSE 1 END, name")]
         for key, lbl, val, show in fields:
             ttk.Label(f, text=lbl).grid(row=r, column=1, sticky="e", pady=4)
             sv = tk.StringVar(value=val)
-            e = ttk.Entry(f, textvariable=sv, width=26, justify="center", show=show)
+            if key == "user" and names:
+                e = ttk.Combobox(f, textvariable=sv, width=24, justify="center", values=names)
+            else:
+                e = ttk.Entry(f, textvariable=sv, width=26, justify="center", show=show)
             e.grid(row=r, column=0, pady=4)
             self.v[key] = sv
             self.ents[key] = e
             r += 1
-        if not first and app.local.get("last_login"):
+        if not first and app.local.get("last_login") in names:
             self.v["user"].set(app.local.get("last_login"))
+        elif not first and len(names) == 1:
+            self.v["user"].set(names[0])
         self.msg = ttk.Label(f, text="", foreground=P["err"], wraplength=360, justify="right")
         self.msg.grid(row=r, column=0, columnspan=2, pady=(6, 0))
         r += 1
@@ -2801,6 +2808,11 @@ class LoginDialog(tk.Toplevel):
         bb.grid(row=r, column=0, columnspan=2, pady=(10, 0), sticky="ew")
         ttk.Button(bb, text="ساخت و ورود" if first else "ورود", style="Accent.TButton", command=self.ok).pack(side="right")
         ttk.Button(bb, text="بستن برنامه", command=self.cancel).pack(side="left")
+        if not first:
+            fl = tk.Label(f, text="رمز را فراموش کرده‌اید؟", bg=P["white"], fg=P["copper"], cursor="hand2",
+                          font=app.F["small"])
+            fl.grid(row=r + 1, column=0, columnspan=2, pady=(10, 0))
+            fl.bind("<Button-1>", lambda e: self.forgot())
         self.bind("<Return>", lambda e: self.ok())
         self.protocol("WM_DELETE_WINDOW", self.cancel)
         self.update_idletasks()
@@ -2829,6 +2841,16 @@ class LoginDialog(tk.Toplevel):
         self.result = u
         self.destroy()
 
+    def forgot(self):
+        folder = self.app.db.folder
+        if messagebox.askyesno(self.title(), "برای ساختن رمز تازه برای مدیر کل:\n\n"
+                               "۱) در پوشه‌ی داده‌ی برنامه (همین پوشه که الان باز می‌شود) یک فایل متنی خالی با اسم\n"
+                               "      %s\n   بسازید (کلیک راست ← New ← Text Document).\n"
+                               "۲) برنامه را ببندید و دوباره باز کنید؛ برنامه می‌پرسد رمز تازه‌ی کدام مدیر کل را بگذارد.\n\n"
+                               "فقط کسی که به پوشه‌ی داده (Google Drive) دسترسی دارد می‌تواند این کار را بکند.\n"
+                               "پوشه باز شود؟" % RESET_FILE, parent=self):
+            L.open_path(folder)
+
     def create_admin(self):
         db = self.app.db
         name = self.v["user"].get().strip()
@@ -2855,9 +2877,49 @@ class LoginDialog(tk.Toplevel):
         self.destroy()
 
 
+RESET_FILE = "بازنشانی-رمز.txt"
+
+
+def reset_flow(app):
+    """a file «بازنشانی-رمز.txt» in the data folder lets whoever can reach the folder set a new admin password"""
+    db = app.db
+    names = [n for n in os.listdir(db.folder) if n.lower().startswith("بازنشانی-رمز") or n.lower().startswith("reset")]
+    if not names or not users_exist(db):
+        return
+    admins = [u for u in db.q("SELECT * FROM users WHERE role='admin' ORDER BY name")] or \
+        [u for u in db.q("SELECT * FROM users ORDER BY name")]
+    from tkinter import simpledialog
+    lst = "\n".join("%d) %s%s" % (i, u["name"], "" if (u["active"] is None or u["active"]) else " (غیرفعال)")
+                    for i, u in enumerate(admins, 1))
+    pick = simpledialog.askstring(APP_TITLE, "فایل «%s» در پوشه‌ی داده پیدا شد.\nرمز تازه برای کدام کاربر؟ شماره را بنویسید:\n\n%s"
+                                  % (names[0], lst), parent=app)
+    try:
+        u = admins[int((pick or "").translate(_DIGITS).strip()) - 1]
+    except (ValueError, IndexError):
+        return
+    pw = simpledialog.askstring(APP_TITLE, "رمز تازه برای «%s» (حداقل ۴ حرف):" % u["name"], show="•", parent=app)
+    if not pw or len(pw) < 4:
+        return messagebox.showwarning(APP_TITLE, "رمز عوض نشد (حداقل ۴ حرف).", parent=app)
+    salt = os.urandom(16).hex()
+    with db.tx("بازنشانی رمز %s با فایل بازنشانی" % u["name"]) as con:
+        con.execute("UPDATE users SET salt=?, pw_hash=?, active=1, role='admin', perms=NULL WHERE id=?",
+                    (salt, hash_pw(pw, salt), u["id"]))
+    for n in names:
+        try:
+            os.remove(os.path.join(db.folder, n))
+        except OSError:
+            pass
+    messagebox.showinfo(APP_TITLE, "رمز «%s» عوض شد. حالا با همین نام کاربری و رمز تازه وارد شوید." % u["name"], parent=app)
+    app.local["last_login"] = u["name"]
+
+
 def login_flow(app):
     """asks for username + password (or, the very first time, makes the general manager); exits on close"""
     db = app.db
+    try:
+        reset_flow(app)
+    except Exception as e:
+        messagebox.showerror(APP_TITLE, "بازنشانی رمز ممکن نشد:\n%s" % e, parent=app)
     d = LoginDialog(app, first=not users_exist(db))
     app.wait_window(d)
     if not d.result:
