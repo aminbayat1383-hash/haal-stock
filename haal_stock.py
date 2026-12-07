@@ -27,7 +27,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "3.4"
+VERSION = "3.4.1"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -2857,11 +2857,6 @@ class LoginDialog(tk.Toplevel):
         bb.grid(row=r, column=0, columnspan=2, pady=(10, 0), sticky="ew")
         ttk.Button(bb, text="ساخت و ورود" if first else "ورود", style="Accent.TButton", command=self.ok).pack(side="right")
         ttk.Button(bb, text="بستن برنامه", command=self.cancel).pack(side="left")
-        if not first:
-            fl = tk.Label(f, text="رمز را فراموش کرده‌اید؟", bg=P["white"], fg=P["copper"], cursor="hand2",
-                          font=app.F["small"])
-            fl.grid(row=r + 1, column=0, columnspan=2, pady=(10, 0))
-            fl.bind("<Button-1>", lambda e: self.forgot())
         self.bind("<Return>", lambda e: self.ok())
         self.protocol("WM_DELETE_WINDOW", self.cancel)
         self.update_idletasks()
@@ -2890,16 +2885,6 @@ class LoginDialog(tk.Toplevel):
         self.result = u
         self.destroy()
 
-    def forgot(self):
-        folder = self.app.db.folder
-        if messagebox.askyesno(self.title(), "برای ساختن رمز تازه برای مدیر کل:\n\n"
-                               "۱) در پوشه‌ی داده‌ی برنامه (همین پوشه که الان باز می‌شود) یک فایل متنی خالی با اسم\n"
-                               "      %s\n   بسازید (کلیک راست ← New ← Text Document).\n"
-                               "۲) برنامه را ببندید و دوباره باز کنید؛ برنامه می‌پرسد رمز تازه‌ی کدام مدیر کل را بگذارد.\n\n"
-                               "فقط کسی که به پوشه‌ی داده (Google Drive) دسترسی دارد می‌تواند این کار را بکند.\n"
-                               "پوشه باز شود؟" % RESET_FILE, parent=self):
-            L.open_path(folder)
-
     def create_admin(self):
         db = self.app.db
         name = self.v["user"].get().strip()
@@ -2926,6 +2911,134 @@ class LoginDialog(tk.Toplevel):
         self.destroy()
 
 
+def find_data_folders(limit=6):
+    """folders that hold this app's data (journal-*.jsonl) inside Google Drive, searched a few levels deep"""
+    roots = []
+    if L.IS_WIN:
+        import string
+        for d in string.ascii_uppercase[3:]:
+            r = "%s:\\" % d
+            if os.path.isdir(r) and in_google_drive(r):
+                roots.append(r)
+    home = os.path.expanduser("~")
+    cs = os.path.join(home, "Library", "CloudStorage")
+    if os.path.isdir(cs):
+        roots += [os.path.join(cs, n) for n in os.listdir(cs) if n.lower().startswith("googledrive")]
+    for n in ("Google Drive", "My Drive", "GoogleDrive"):
+        if os.path.isdir(os.path.join(home, n)):
+            roots.append(os.path.join(home, n))
+    found = []
+    t0 = datetime.datetime.now()
+
+    def walk(p, depth):
+        if len(found) >= limit or depth > 4 or (datetime.datetime.now() - t0).total_seconds() > 20:
+            return
+        try:
+            names = os.listdir(p)
+        except OSError:
+            return
+        if any(n.startswith("journal-") and ".jsonl" in n for n in names):
+            found.append(p)
+            return
+        for n in names:
+            if n.startswith(".") or n.startswith("$"):
+                continue
+            q = os.path.join(p, n)
+            if os.path.isdir(q):
+                walk(q, depth + 1)
+    for r in roots:
+        walk(r, 0)
+    return found
+
+
+class FirstRunDialog(tk.Toplevel):
+    """no user in the opened data folder: first connect the shared Google Drive data, only then make a manager"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app, self.result = app, None
+        self.title("راه‌اندازی — %s" % APP_TITLE)
+        self.configure(bg=P["white"])
+        self.resizable(False, False)
+        f = ttk.Frame(self, padding=24)
+        f.pack(fill="both", expand=True)
+        logo = getattr(app, "logo", None) or L.logo_image(self)
+        self._logo = logo
+        if logo:
+            tk.Label(f, image=logo, bg=P["white"]).pack(pady=(0, 10))
+        ttk.Label(f, text="اتصال به داده‌ی برنامه", font=app.F["title"]).pack()
+        ttk.Label(f, text="در پوشه‌ی داده‌ی این کامپیوتر هنوز هیچ کاربری نیست.\n"
+                          "اگر برنامه روی کامپیوتر دیگری هم استفاده می‌شود، اول Google Drive را روی این کامپیوتر وصل کنید "
+                          "و پوشه‌ی داده‌ی برنامه را انتخاب کنید؛ بعد با نام کاربری‌ای که مدیر کل ساخته وارد شوید.",
+                  style="Muted.TLabel", wraplength=440, justify="right").pack(pady=(6, 10))
+        self.st = ttk.Label(f, text="در حال جستجوی پوشه‌ی داده در Google Drive…", wraplength=440, justify="right")
+        self.st.pack(anchor="e")
+        self.found_f = ttk.Frame(f)
+        self.found_f.pack(fill="x", pady=(6, 0))
+        bb = ttk.Frame(f)
+        bb.pack(fill="x", pady=(12, 0))
+        ttk.Button(bb, text="انتخاب پوشه‌ی داده در Google Drive…", style="Accent.TButton", command=self.pick).pack(fill="x")
+        ttk.Button(bb, text="⟳ جستجوی دوباره (بعد از وصل شدن Google Drive)", command=self.search).pack(fill="x", pady=4)
+        ttk.Separator(f).pack(fill="x", pady=10)
+        ttk.Button(f, text="این اولین کامپیوتر است — ساخت حساب مدیر کل", command=self.fresh).pack(fill="x")
+        ttk.Button(f, text="بستن برنامه", command=self.cancel).pack(fill="x", pady=(4, 0))
+        self.protocol("WM_DELETE_WINDOW", self.cancel)
+        self.update_idletasks()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry("+%d+%d" % ((sw - self.winfo_reqwidth()) // 2, max(20, (sh - self.winfo_reqheight()) // 3)))
+        self.grab_set()
+        self.after(200, self.search)
+
+    def search(self):
+        self.st.configure(text="در حال جستجوی پوشه‌ی داده در Google Drive…")
+        for w in self.found_f.winfo_children():
+            w.destroy()
+
+        def done(found, err):
+            if not self.winfo_exists():
+                return
+            found = [p for p in (found or []) if os.path.normcase(os.path.abspath(p)) !=
+                     os.path.normcase(os.path.abspath(self.app.db.folder))]
+            if not found:
+                self.st.configure(text="پوشه‌ی داده پیدا نشد. Google Drive را باز و وارد حساب کنید، چند دقیقه صبر کنید تا "
+                                       "پوشه‌ها بیایند و «جستجوی دوباره» را بزنید؛ یا خودتان پوشه را انتخاب کنید.")
+                return
+            self.st.configure(text="پوشه‌ی داده پیدا شد:")
+            for p in found:
+                ttk.Button(self.found_f, text="✓ وصل شدن به:  %s" % p, command=lambda p=p: self.use(p)).pack(fill="x", pady=2)
+        run_bg(self, find_data_folders, done)
+
+    def pick(self):
+        d = filedialog.askdirectory(parent=self, title="پوشه‌ی داده‌ی برنامه در Google Drive")
+        if d:
+            self.use(d)
+
+    def use(self, d):
+        if not journal_files(d):
+            return messagebox.showwarning(self.title(), "در این پوشه داده‌ی برنامه نیست (فایل‌های journal-…).\n"
+                                                        "پوشه‌ای را انتخاب کنید که روی کامپیوتر اصلی در تنظیمات برنامه "
+                                                        "انتخاب شده.", parent=self)
+        if not self.app.open_db(d):
+            return
+        if not users_exist(self.app.db):
+            return messagebox.showinfo(self.title(), "به داده وصل شد ولی در آن هم هنوز کاربری تعریف نشده.\n"
+                                                     "«ساخت حساب مدیر کل» را بزنید.", parent=self)
+        self.result = "connected"
+        self.destroy()
+
+    def fresh(self):
+        if not messagebox.askyesno(self.title(), "مطمئنید این اولین کامپیوتر است و داده‌ی برنامه روی کامپیوتر دیگری نیست؟\n\n"
+                                                 "اگر روی کامپیوتر دیگری کاربر ساخته‌اید، اول Google Drive را وصل کنید و "
+                                                 "پوشه‌ی داده را انتخاب کنید.", parent=self):
+            return
+        self.result = "fresh"
+        self.destroy()
+
+    def cancel(self):
+        self.result = None
+        self.destroy()
+
+
 RESET_FILE = "بازنشانی-رمز.txt"
 
 
@@ -2935,6 +3048,16 @@ def reset_flow(app):
     names = [n for n in os.listdir(db.folder) if n.lower().startswith("بازنشانی-رمز") or n.lower().startswith("reset")]
     if not names or not users_exist(db):
         return
+    rec = (db.settings.get("recovery") or "").strip()
+    if rec:
+        try:
+            with open(os.path.join(db.folder, names[0]), "r", encoding="utf-8-sig") as fh:
+                given = fh.read().strip()
+            salt, h = rec.split(":", 1)
+            if not given or hash_pw(given, salt) != h:
+                return          # wrong or missing code: behave as if there were no file
+        except (OSError, ValueError):
+            return
     admins = [u for u in db.q("SELECT * FROM users WHERE role='admin' ORDER BY name")] or \
         [u for u in db.q("SELECT * FROM users ORDER BY name")]
     from tkinter import simpledialog
@@ -2969,6 +3092,13 @@ def login_flow(app):
         reset_flow(app)
     except Exception as e:
         messagebox.showerror(APP_TITLE, "بازنشانی رمز ممکن نشد:\n%s" % e, parent=app)
+    if not users_exist(db):
+        fr = FirstRunDialog(app)
+        app.wait_window(fr)
+        if not fr.result:
+            app.destroy()
+            sys.exit(0)
+        db = app.db
     d = LoginDialog(app, first=not users_exist(db))
     app.wait_window(d)
     if not d.result:
@@ -3062,9 +3192,38 @@ class UsersPage(Page):
         ttk.Button(bb, text="ذخیره", style="Accent.TButton", command=self.save).pack(side="right")
         ttk.Button(bb, text="کاربر جدید", command=self.new).pack(side="right", padx=6)
         ttk.Button(bb, text="حذف", command=self.delete).pack(side="left")
+        r += 1
+        rb = ttk.Frame(f)
+        rb.grid(row=r, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ttk.Button(rb, text="کد بازیابی…", style="Small.TButton", command=self.set_recovery).pack(side="left")
+        self.rec_lbl = ttk.Label(rb, text="", style="Muted.TLabel")
+        self.rec_lbl.pack(side="right")
+        self.show_recovery()
         self.sel = None
         self.fill()
         self.new()
+
+    def show_recovery(self):
+        ok = bool((self.db.settings.get("recovery") or "").strip())
+        self.rec_lbl.configure(text="کد بازیابی مدیر کل: تنظیم شده ✓" if ok else "⚠ کد بازیابی مدیر کل تنظیم نشده",
+                               foreground=P["ok"] if ok else P["amb"])
+
+    def set_recovery(self):
+        from tkinter import simpledialog
+        a = simpledialog.askstring(self.title(), "کد بازیابی (حداقل ۶ حرف؛ جایی امن یادداشتش کنید):", show="•", parent=self)
+        if not a:
+            return
+        if len(a.strip()) < 6:
+            return messagebox.showwarning(self.title(), "حداقل ۶ حرف.", parent=self)
+        b = simpledialog.askstring(self.title(), "تکرار کد بازیابی:", show="•", parent=self)
+        if (b or "").strip() != a.strip():
+            return messagebox.showwarning(self.title(), "دو بار یکی نبود؛ ذخیره نشد.", parent=self)
+        salt = os.urandom(16).hex()
+        with self.db.tx("تنظیم کد بازیابی مدیر کل") as con:
+            con.execute("INSERT OR REPLACE INTO settings(key, value) VALUES('recovery', ?)", ("%s:%s" % (salt, hash_pw(a.strip(), salt)),))
+        self.db.load_settings()
+        self.show_recovery()
+        self.app.toast("✓ کد بازیابی ذخیره شد")
 
     def fill(self):
         self.tv.delete(*self.tv.get_children())
