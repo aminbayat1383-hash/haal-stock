@@ -27,7 +27,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "3.3"
+VERSION = "3.4"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -282,7 +282,8 @@ KIND_NAMES = {"sale_site": "فروش سایت", "sale_shop": "فروش حضور�
               "edge": "ادج کردن", "purchase": "خرید اویل", "adjust": "اصلاح موجودی", "import": "ورود اکسل",
               "edged_in": "ورود عطر ادج‌شده", "receive": "ورود کالا", "count": "انبارگردانی",
               "edge_plan": "ادج گروهی", "material": "مواد اولیه", "sale_manual": "فروش دستی",
-              "pack": "بسته‌بندی آماده", "ready_adj": "اصلاح آماده‌ها", "new_perfume": "عطر جدید"}
+              "pack": "بسته‌بندی آماده", "ready_adj": "اصلاح آماده‌ها", "new_perfume": "عطر جدید",
+              "tester": "پر کردن تستر فروشگاه"}
 
 
 def _log_entry(r):
@@ -669,6 +670,11 @@ def perfume_rows(db, include_inactive=True):
     for r in db.q("SELECT * FROM prices ORDER BY date, id"):
         prices.setdefault(r["code"], []).append(r)
     sold, bottles, span, have_sales = sales_stats(db)
+    # shop testers are real daily use too (for days-left and ordering), but not «sales»
+    since_t = (datetime.datetime.now() - datetime.timedelta(days=span)).strftime("%Y-%m-%d %H:%M:%S")
+    tester_g = {r["code"]: r["g"] or 0 for r in db.q(
+        "SELECT m.code, SUM(-m.edged) g FROM movements m JOIN batches b ON b.id=m.batch WHERE b.undone=0 "
+        "AND COALESCE(m.undone,0)=0 AND m.kind='tester' AND m.ts >= ? GROUP BY m.code", (since_t,))}
     ordered = on_order(db)
     st = db.settings
     method = st.get("method") or "sales"
@@ -684,7 +690,7 @@ def perfume_rows(db, include_inactive=True):
         d["ratio"] = db.par(p, "alcohol_ratio")
         d["sold"] = sold.get(p["code"], 0.0)
         d["bottles"] = bottles.get(p["code"], 0)
-        d["daily"] = max(0.0, d["sold"]) / span
+        d["daily"] = max(0.0, d["sold"] + tester_g.get(p["code"], 0.0)) / span
         d["days_left"] = (max(0.0, d["potential"]) / d["daily"]) if d["daily"] > 0 else None
         d["on_order"] = ordered.get(p["code"], 0.0)
         last = d["prices"][-1]["price"] if d["prices"] else None
@@ -1424,6 +1430,7 @@ class App(tk.Tk):
         ("خرید", "سفارش به ساپلایر", "planner", "orders"),
         ("خرید", "سفارش‌های در راه", "orders", "orders"),
         ("انبار", "عطرهای آماده", "ready", "ready"),
+        ("انبار", "تستر فروشگاه", "testers", "testers"),
         ("انبار", "انبارگردانی", "count", "count"),
         ("انبار", "ورود و خروج با اکسل", "bulk", "bulk"),
         ("انبار", "مواد اولیه و ملزومات", "materials", "materials"),
@@ -1608,6 +1615,7 @@ class App(tk.Tk):
         "suppliers": lambda app: SuppliersWindow(app), "users": lambda app: UsersPage(app),
         "settings": lambda app: SettingsDialog(app), "bulk": lambda app: BulkExcelPage(app),
         "ready": lambda app: ReadyPage(app), "files": lambda app: FilesPage(app),
+        "testers": lambda app: TesterPage(app),
         "newperf": lambda app: NewPerfumesPage(app),
     }
 
@@ -1684,7 +1692,8 @@ class App(tk.Tk):
                ("کاربران", "users"), ("امروز", "home"), ("موجودی", "stock"), ("ورود اکسل موجودی", "import_stock"),
                ("ورود و خروج گروهی با اکسل", "bulk"), ("ادج گروهی با اکسل", "bulk"), ("عطرهای آماده", "ready"),
                ("بسته‌بندی عطر آماده", "ready"), ("فایل‌های واردشده", "files"), ("عطر جدید", "newperf"),
-               ("تعریف عطر جدید", "newperf"), ("عطرهای جدید سایت", "newperf"))
+               ("تعریف عطر جدید", "newperf"), ("عطرهای جدید سایت", "newperf"), ("تستر فروشگاه", "testers"),
+               ("پر کردن تستر", "testers"), ("هزینه‌ی تسترها", "testers"))
 
     def palette_labels(self):
         perms = {k: p for _, _, k, p in self.NAV}
@@ -1910,7 +1919,7 @@ PAGE_KEYS = {"SalesStartPage": "sales", "SalesImportWindow": "sales", "ManualSal
              "OrdersWindow": "orders", "CountWindow": "count", "MaterialsWindow": "materials",
              "SalesReportWindow": "report", "ActivityWindow": "activity", "HistoryWindow": "history",
              "TagsWindow": "tags", "SuppliersWindow": "suppliers", "UsersPage": "users", "SettingsDialog": "settings",
-             "BulkExcelPage": "bulk", "ReadyPage": "ready", "FilesPage": "files", "NewPerfumesPage": "newperf"}
+             "BulkExcelPage": "bulk", "ReadyPage": "ready", "FilesPage": "files", "TesterPage": "testers", "NewPerfumesPage": "newperf"}
 
 
 class Page(tk.Frame):
@@ -2692,6 +2701,7 @@ PERM_DEFS = (
     ("manual", "فروش دستی", "do", "فروش خارج از سایت"),
     ("edge", "ثبت ادج", "do", "اویل → عطر ادج‌شده"),
     ("ready", "عطرهای آماده", "do", "بسته‌بندی عطر آماده و اصلاح تعداد آماده‌ها"),
+    ("testers", "تستر فروشگاه", "do", "پر کردن تستر ویترین از عطر ادج‌شده و دیدن مصرف تسترها"),
     ("receive", "ورود کالا", "do", "رسیدن اویل، عطر و مواد اولیه"),
     ("orders", "سفارش به ساپلایر", "do", "سبد سفارش و سفارش‌های در راه"),
     ("count", "انبارگردانی و اصلاح موجودی", "do", "تغییر دستی موجودی و ورود اکسل موجودی"),
@@ -2706,16 +2716,16 @@ PERMS = tuple((k, lbl) for k, lbl, _, _ in PERM_DEFS)
 ALL_PERMS = tuple(k for k, _ in PERMS) + ("users",)      # «users» belongs only to the general manager
 SECRET_PERMS = ("view_totals", "prices", "view_suppliers", "export")
 ROLES = (("admin", "مدیر کل", ALL_PERMS),
-         ("manager", "مسئول انبار", ("view_stock", "view_suppliers", "reports", "files", "sales", "manual", "edge", "ready",
+         ("manager", "مسئول انبار", ("view_stock", "view_suppliers", "reports", "files", "sales", "manual", "edge", "ready", "testers",
                                      "receive", "orders", "count", "bulk", "materials", "new_perfume", "manage", "undo")),
-         ("staff", "کارمند", ("view_stock", "sales", "manual", "edge", "ready", "receive", "count")),
+         ("staff", "کارمند", ("view_stock", "sales", "manual", "edge", "ready", "testers", "receive", "count")),
          ("viewer", "فقط مشاهده", ("view_stock", "reports")))
 ROLE_NAMES = {k: n for k, n, _ in ROLES}
 ROLE_NAMES["custom"] = "کاربر"
-SIMPLE_KEYS = ("home", "stock", "sales", "manual", "edge", "ready", "receive", "planner")
+SIMPLE_KEYS = ("home", "stock", "sales", "manual", "edge", "ready", "testers", "receive", "planner")
 # version 3.0/3.1 stored permission lists without the keys added in 3.2 -> carry the old meaning over
 _PERM_IMPLIED = {"count": ("bulk",), "reports": ("activity",), "manage": ("new_perfume", "view_suppliers"),
-                 "undo": ("files",), "edge": ("ready",), "orders": ("view_suppliers",)}
+                 "undo": ("files",), "edge": ("ready", "testers"), "orders": ("view_suppliers",)}
 _PERMS_32 = {"view_totals", "view_suppliers", "export", "activity", "files", "ready", "bulk", "new_perfume"}
 
 
@@ -3286,6 +3296,8 @@ class PerfumePanel(tk.Frame):
             acts.append(("+ سبد", lambda: add_to_basket(app, [r["code"]])))
         if app.can("ready"):
             acts.append(("آماده‌ها…", lambda: ReadyDialog(app, r["code"])))
+        if app.can("testers"):
+            acts.append(("پر کردن تستر", lambda: TesterPage(app, prefill=r["code"])))
         acts.append(("جزئیات…", lambda: PerfumeDialog(app, r["code"])))
         for i, (t, cmd) in enumerate(acts):
             ttk.Button(self.btns, text=t, style="Small.TButton", command=cmd).grid(row=i // 3, column=2 - i % 3, sticky="ew",
@@ -9380,6 +9392,336 @@ class FilesPage(Page):
     def open_dir(self):
         os.makedirs(files_dir(self.db), exist_ok=True)
         L.open_path(files_dir(self.db))
+
+
+# --------------------------------------------------------------------------- shop testers (3.4)
+JMONTHS = ("فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند")
+
+
+def jmonth_label(key):
+    """'1405/09' -> 'آذر ۱۴۰۵'"""
+    try:
+        y, m = key.split("/")
+        return "%s %s" % (JMONTHS[int(m) - 1], y)
+    except (ValueError, IndexError):
+        return key
+
+
+def price_at(prices, ts):
+    """price valid at a moment: the last one on/before ts, else the first later one"""
+    if not prices:
+        return None
+    before = [p for p in prices if (p["date"] or "") <= (ts or "")]
+    p = before[-1] if before else prices[0]
+    return p["price"]
+
+
+def tester_cost(db, prow, grams, ts, alc_prices=None):
+    """cost of `grams` edged perfume: oil share × oil price (+ alcohol share × alcohol price if known)"""
+    ratio = db.par(prow, "alcohol_ratio")
+    oil_g = grams / (1 + ratio)
+    op = price_at(prow.get("prices") or [], ts)
+    if op is None:
+        return None
+    cost = oil_g * op
+    if alc_prices:
+        ap = price_at(alc_prices, ts)
+        if ap:
+            cost += (grams - oil_g) * ap
+    return cost
+
+
+def tester_rows(app):
+    """all shop-tester refills (not undone) with perfume row and cost"""
+    db = app.db
+    perf = {r["code"]: r for r in app.rows}
+    alc = alcohol_material(db)
+    alc_prices = [p for p in db.q("SELECT * FROM prices WHERE code=? ORDER BY date, id", ("M:" + alc["id"],))] if alc else []
+    out = []
+    for m in db.q("SELECT m.*, b.undone bu FROM movements m JOIN batches b ON b.id=m.batch WHERE m.kind='tester' "
+                  "AND b.undone=0 AND COALESCE(m.undone,0)=0 ORDER BY m.ts DESC, m.id DESC"):
+        p = perf.get(m["code"])
+        g = -(m["edged"] or 0)
+        out.append(dict(m=m, code=m["code"], p=p, grams=g, ml=m["qty"], month=jdate(m["ts"])[:7],
+                        cost=tester_cost(db, p, g, m["ts"], alc_prices) if p else None))
+    return out
+
+
+class TesterPage(Page):
+    """refilling the shop testers (sprayed by customers) from edged perfume, and what they cost per month"""
+    KEY = "testers"
+
+    def __init__(self, app, prefill=None):
+        super().__init__(app)
+        self.app, self.db = app, app.db
+        self.title("تستر فروشگاه")
+        self.lines = []
+        self.money, self.totals = app.can("prices"), app.can("view_totals")
+        F = app.F
+        m = ttk.Frame(self, padding=14, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        ttk.Label(m, text="هر بار که تستر ویترین یک عطر را از عطر ادج‌شده پر می‌کنید اینجا ثبت کنید. همان مقدار از ادج‌شده کم "
+                          "می‌شود و پایین صفحه مصرف و هزینه‌ی تسترها ماه‌به‌ماه حساب می‌شود.",
+                  style="App.TLabel", foreground=P["muted"], wraplength=1000, justify="right").pack(anchor="e")
+        top = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        top.pack(fill="x", pady=(8, 0))
+        f = ttk.Frame(top, padding=10)
+        f.pack(fill="x")
+        rows = sorted(app.rows, key=lambda x: code_key(x["code"]))
+        self.labels = [item_label(x) for x in rows]
+        self.by_label = {item_label(x): x["code"] for x in rows}
+        ttk.Label(f, text="عطر:").grid(row=0, column=7, sticky="e")
+        self.item = tk.StringVar()
+        self.cb = ttk.Combobox(f, textvariable=self.item, values=self.labels[:300], width=36, justify="right")
+        self.cb.grid(row=0, column=6, padx=4)
+        self.cb.bind("<<ComboboxSelected>>", lambda e: self.on_item())
+        Suggest(self.cb, self.item, lambda: self.labels, self.pick, width=480)
+        ttk.Label(f, text="مقدار:").grid(row=0, column=5, sticky="e")
+        self.qty = tk.StringVar()
+        self.qe = ttk.Entry(f, textvariable=self.qty, width=7, justify="center")
+        self.qe.grid(row=0, column=4, padx=4)
+        self.qe.bind("<Return>", lambda e: self.add())
+        self.unit = tk.StringVar(value="میل")
+        ttk.Combobox(f, textvariable=self.unit, values=["میل", "گرم"], width=5, state="readonly",
+                     justify="center").grid(row=0, column=3, padx=4)
+        ttk.Label(f, text="تاریخ:").grid(row=1, column=7, sticky="e", pady=(6, 0))
+        self.date = tk.StringVar(value=today_j())
+        ttk.Entry(f, textvariable=self.date, width=11, justify="center").grid(row=1, column=6, sticky="e", padx=4, pady=(6, 0))
+        ttk.Label(f, text="توضیح:").grid(row=1, column=5, sticky="e", pady=(6, 0))
+        self.note = tk.StringVar()
+        ttk.Entry(f, textvariable=self.note, width=24, justify="right").grid(row=1, column=2, columnspan=3, sticky="ew",
+                                                                           padx=4, pady=(6, 0))
+        ttk.Button(f, text="+ افزودن", style="Accent.TButton", command=self.add).grid(row=0, column=0, rowspan=2, padx=(8, 0))
+        self.hint = ttk.Label(f, text="", style="Muted.TLabel")
+        self.hint.grid(row=2, column=2, columnspan=6, sticky="e", pady=(4, 0))
+        self.ltv = _card_tree(m, (("note", "توضیح", 200), ("cost", "هزینه", 110), ("g", "گرم", 70), ("ml", "میل", 70),
+                                  ("date", "تاریخ", 90), ("name", "عطر", 300)), None,
+                              anchors={"name": "e", "note": "e"}, stretch=("name",))
+        if not self.money:
+            self.ltv["displaycolumns"] = ("note", "g", "ml", "date", "name")
+        self.ltv.bind("<Delete>", lambda e: self.remove())
+        self.ltv.master.pack_configure(expand=False)
+        self.ltv.configure(height=3)
+        bar = ttk.Frame(m, style="App.TFrame")
+        bar.pack(fill="x", pady=(6, 0))
+        self.ok_btn = ttk.Button(bar, text="ثبت لیست", style="Accent.TButton", command=self.apply)
+        self.ok_btn.pack(side="left")
+        ttk.Button(bar, text="حذف ردیف", command=self.remove).pack(side="left", padx=8)
+        # ---- report
+        hb = ttk.Frame(m, style="App.TFrame")
+        hb.pack(fill="x", pady=(12, 0))
+        ttk.Label(hb, text="مصرف تسترها", style="App.TLabel", font=F["head"]).pack(side="right")
+        ttk.Label(hb, text="ماه:", style="App.TLabel").pack(side="right", padx=(16, 4))
+        self.month = tk.StringVar()
+        self.mcb = ttk.Combobox(hb, textvariable=self.month, state="readonly", width=16, justify="right")
+        self.mcb.pack(side="right")
+        self.mcb.bind("<<ComboboxSelected>>", lambda e: self.fill())
+        if app.can("export"):
+            ttk.Button(hb, text="خروجی اکسل", command=self.export).pack(side="left")
+        nb = ttk.Notebook(m)
+        nb.pack(fill="both", expand=True, pady=(6, 0))
+        t1 = ttk.Frame(nb, padding=4)
+        nb.add(t1, text="جمع هر عطر")
+        self.stv = _card_tree(t1, (("cost", "هزینه", 120), ("g", "گرم", 80), ("ml", "میل", 80), ("n", "دفعات پر کردن", 100),
+                                   ("name", "عطر", 300), ("code", "کد", 60)), None, anchors={"name": "e"}, stretch=("name",))
+        t2 = ttk.Frame(nb, padding=4)
+        nb.add(t2, text="ریز پر کردن‌ها")
+        self.dtv = _card_tree(t2, (("note", "توضیح", 220), ("cost", "هزینه", 110), ("g", "گرم", 70),
+                                   ("name", "عطر", 280), ("code", "کد", 60), ("date", "تاریخ", 90)), None,
+                              anchors={"name": "e", "note": "e"}, stretch=("name",))
+        if not self.money:
+            self.stv["displaycolumns"] = ("g", "ml", "n", "name", "code")
+            self.dtv["displaycolumns"] = ("note", "g", "name", "code", "date")
+        self.sum = ttk.Label(m, text="", style="App.TLabel")
+        self.sum.pack(anchor="e", pady=(4, 0))
+        self.fill_lines()
+        self.fill_months()
+        self.fill()
+        r = {x["code"]: x for x in app.rows}.get(prefill) if prefill else None
+        if r:
+            self.pick(item_label(r))
+        else:
+            self.cb.focus_set()
+
+    def on_app_refresh(self):
+        self.fill_months()
+        self.fill()
+
+    # ---- entry
+    def pick(self, lb):
+        self.item.set(lb)
+        self.on_item()
+        self.qe.focus_set()
+        self.qe.select_range(0, "end")
+
+    def on_item(self):
+        code = self.by_label.get(self.item.get())
+        if not code:
+            return self.hint.configure(text="")
+        last = self.db.one("SELECT m.qty, m.edged, m.ts FROM movements m JOIN batches b ON b.id=m.batch WHERE m.kind='tester' "
+                           "AND m.code=? AND b.undone=0 AND COALESCE(m.undone,0)=0 ORDER BY m.ts DESC LIMIT 1", (code,))
+        p = {x["code"]: x for x in self.app.rows}.get(code)
+        txt = "ادج‌شده‌ی الان: %s" % fmt_weight((p or {}).get("edged") or 0)
+        if last:
+            txt += "   ·   آخرین پر کردن: %s، %s میل" % (jdate(last["ts"]), fmt_g(last["qty"] or 0))
+            if not self.qty.get():
+                self.qty.set(fmt_g(last["qty"] or 0).replace(",", ""))
+                self.unit.set("میل")
+        self.hint.configure(text=txt)
+
+    def add(self):
+        code = self.by_label.get(self.item.get())
+        if not code:
+            return messagebox.showwarning(self.title(), "عطر را از لیست انتخاب کنید (کد یا اسم را تایپ کنید).", parent=self)
+        q = num(self.qty.get())
+        if not q or q <= 0:
+            return messagebox.showwarning(self.title(), "مقدار را وارد کنید.", parent=self)
+        d = parse_jdate(self.date.get())
+        if not d:
+            return messagebox.showwarning(self.title(), "تاریخ درست نیست (مثلاً %s)." % today_j(), parent=self)
+        p = {x["code"]: x for x in self.app.rows}[code]
+        dens = self.db.par(p, "density")
+        ml, g = (q, q * dens) if self.unit.get() == "میل" else (q / dens if dens else q, q)
+        self.lines.append(dict(code=code, label=self.item.get(), ml=ml, g=g, ts=d, note=self.note.get().strip(),
+                               cost=tester_cost(self.db, p, g, d)))
+        self.item.set("")
+        self.qty.set("")
+        self.note.set("")
+        self.hint.configure(text="")
+        self.fill_lines()
+        self.cb.focus_set()
+
+    def remove(self):
+        for iid in sorted(self.ltv.selection(), key=int, reverse=True):
+            del self.lines[int(iid)]
+        self.fill_lines()
+
+    def fill_lines(self):
+        self.ltv.delete(*self.ltv.get_children())
+        for i, ln in enumerate(self.lines):
+            self.ltv.insert("", "end", iid=str(i), values=(ln["note"], fmt_money(ln["cost"]) if ln["cost"] else "—",
+                                                           fmt_g(ln["g"]), fmt_g(ln["ml"]), jdate(ln["ts"]), ln["label"]))
+        self.ok_btn.configure(state="normal" if self.lines else "disabled",
+                              text=("ثبت %d ردیف" % len(self.lines)) if self.lines else "ثبت لیست")
+
+    def apply(self):
+        if not self.lines:
+            return
+        perf = {r["code"]: r for r in self.app.rows}
+        need = {}
+        for ln in self.lines:
+            need[ln["code"]] = need.get(ln["code"], 0) + ln["g"]
+        neg = ["%s (ادج‌شده %s، لازم %s)" % (c, fmt_g(perf[c]["edged"] or 0), fmt_g(g)) for c, g in need.items()
+               if g > (perf[c]["edged"] or 0) + 1e-6]
+        if neg and not messagebox.askyesno(self.title(), "ادج‌شده‌ی این‌ها منفی می‌شود:\n%s\n\nباز هم ثبت شود؟"
+                                           % "\n".join(neg[:15]), parent=self):
+            return
+        with self.db.tx("پر کردن تستر فروشگاه: " + "، ".join("%s %s میل" % (ln["code"], fmt_g(ln["ml"]))
+                                                             for ln in self.lines[:15])) as con:
+            b = self.app.new_batch(con, "tester", len(self.lines), note="تستر فروشگاه")
+            for ln in self.lines:
+                self.app.move(con, b, "tester", ln["code"], edged=-ln["g"], qty=round(ln["ml"], 2), volume="تستر فروشگاه",
+                              note=("پر کردن تستر فروشگاه" + (" — " + ln["note"] if ln["note"] else "")), ts=ln["ts"])
+        n = len(self.lines)
+        self.lines = []
+        self.fill_lines()
+        self.app.refresh()
+        self.fill_months()
+        self.fill()
+        self.app.toast("✓ %d تستر پر شد (از ادج‌شده کم شد)" % n, self.app.last_batch())
+
+    # ---- report
+    def fill_months(self):
+        rows = tester_rows(self.app)
+        keys = sorted({r["month"] for r in rows if r["month"]}, reverse=True)
+        cur = jdate(now_iso())[:7]
+        if cur not in keys:
+            keys.insert(0, cur)
+        self.month_keys = keys
+        vals = [jmonth_label(k) for k in keys] + ["همه‌ی ماه‌ها"]
+        self.mcb.configure(values=vals)
+        if self.month.get() not in vals:
+            self.month.set(vals[0])
+        self._rows = rows
+
+    def selected_rows(self):
+        lbl = self.month.get()
+        if lbl == "همه‌ی ماه‌ها":
+            return self._rows
+        key = {jmonth_label(k): k for k in self.month_keys}.get(lbl)
+        return [r for r in self._rows if r["month"] == key]
+
+    def fill(self):
+        rows = self.selected_rows()
+        agg = {}
+        for r in rows:
+            d = agg.setdefault(r["code"], {"code": r["code"], "p": r["p"], "n": 0, "g": 0.0, "ml": 0.0, "cost": 0.0, "nocost": False})
+            d["n"] += 1
+            d["g"] += r["grams"]
+            d["ml"] += r["ml"] or 0
+            if r["cost"] is None:
+                d["nocost"] = True
+            else:
+                d["cost"] += r["cost"]
+        self.stv.delete(*self.stv.get_children())
+        for d in sorted(agg.values(), key=lambda d: -d["g"]):
+            p = d["p"]
+            self.stv.insert("", "end", values=(fmt_money(d["cost"]) + (" +؟" if d["nocost"] and d["cost"] else "") if d["cost"]
+                                               else "بدون قیمت", fmt_g(d["g"]), fmt_g(d["ml"]), d["n"],
+                                               ("%s %s" % (p["brand"] or "", p["name"] or "")).strip() if p else "", d["code"]))
+        self.dtv.delete(*self.dtv.get_children())
+        for r in rows:
+            m = r["m"]
+            p = r["p"]
+            self.dtv.insert("", "end", values=(m["note"] or "", fmt_money(r["cost"]) if r["cost"] else "—",
+                                               fmt_g(r["grams"]), ("%s %s" % (p["brand"] or "", p["name"] or "")).strip() if p else "",
+                                               r["code"], jdate(m["ts"])))
+        parts = ["%d عطر" % len(agg), "%d بار پر کردن" % len(rows)]
+        if self.totals:
+            parts.append("%s میل" % fmt_g(sum(d["ml"] for d in agg.values())))
+        if self.money:
+            tot = sum(d["cost"] for d in agg.values())
+            miss = sum(1 for d in agg.values() if d["nocost"])
+            parts.append("هزینه‌ی تسترها: %s" % fmt_money(tot) + (" (%d عطر قیمت خرید ندارد)" % miss if miss else ""))
+        self.sum.configure(text="   ·   ".join(parts) + "   —   " + self.month.get())
+
+    def export(self):
+        rows = self.selected_rows()
+        p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                         initialfile="تستر-فروشگاه-%s.xlsx" % self.month.get().replace(" ", "-"),
+                                         filetypes=[("Excel", "*.xlsx")])
+        if not p:
+            return
+        import openpyxl
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "جمع هر عطر"
+        ws.append(["تستر فروشگاه — %s" % self.month.get()])
+        ws.append(["کد", "عطر", "دفعات", "میل", "گرم"] + (["هزینه"] if self.money else []))
+        agg = {}
+        for r in rows:
+            d = agg.setdefault(r["code"], [r["code"], ("%s %s" % (r["p"]["brand"] or "", r["p"]["name"] or "")).strip()
+                                           if r["p"] else "", 0, 0.0, 0.0, 0.0])
+            d[2] += 1
+            d[3] += r["ml"] or 0
+            d[4] += r["grams"]
+            d[5] += r["cost"] or 0
+        for d in sorted(agg.values(), key=lambda d: -d[4]):
+            ws.append(d[:5] + ([round(d[5])] if self.money else []))
+        if self.totals or self.money:
+            n = ws.max_row
+            ws.append(["", "جمع", "=SUM(C3:C%d)" % n, "=SUM(D3:D%d)" % n, "=SUM(E3:E%d)" % n] +
+                      (["=SUM(F3:F%d)" % n] if self.money else []))
+        _xl_style(ws, 2, 6 if self.money else 5, [8, 36, 10, 10, 10, 14])
+        ws2 = wb.create_sheet("ریز")
+        ws2.append(["تاریخ", "کد", "عطر", "میل", "گرم"] + (["هزینه"] if self.money else []) + ["توضیح"])
+        for r in rows:
+            ws2.append([jdate(r["m"]["ts"]), r["code"], ("%s %s" % (r["p"]["brand"] or "", r["p"]["name"] or "")).strip()
+                        if r["p"] else "", r["ml"], round(r["grams"], 1)] + ([round(r["cost"]) if r["cost"] else None]
+                                                                              if self.money else []) + [r["m"]["note"] or ""])
+        _xl_style(ws2, 1, 7 if self.money else 6, [11, 8, 34, 8, 8, 12, 30])
+        wb.save(p)
+        L.open_path(p)
 
 
 # --------------------------------------------------------------------------- ready-packed bottles (3.2)
