@@ -27,7 +27,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "3.2.1"
+VERSION = "3.3"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -409,6 +409,7 @@ class DB:
         self.records = len(recs)
         self.partial = bad
         self.sig = self._signature(True)
+        self.seen = seen
         self.settings = dict(DEFAULT_SETTINGS)
         self.load_settings()
 
@@ -984,7 +985,10 @@ def sync_state(db, force=False):
     st["drive"] = in_google_drive(db.folder)
     st["app"] = drive_app_running(force) if st["drive"] else None
     recent = db.last_write and (now - db.last_write).total_seconds() < 45
-    if not st["reachable"]:
+    st["offline"] = _NET["ok"] is False
+    if st["offline"] and st["reachable"]:
+        c, fg, txt = "#B3261E", P["err"], "اینترنت وصل نیست؛ کارها ذخیره و بعداً همگام می‌شوند"
+    elif not st["reachable"]:
         c, fg, txt = "#B3261E", P["err"], "پوشه‌ی داده در دسترس نیست — تغییرات ذخیره نمی‌شود"
     elif not st["drive"]:
         c, fg, txt = "#8C8178", P["muted"], "فقط روی همین کامپیوتر (پوشه در Google Drive نیست)"
@@ -1305,6 +1309,11 @@ class App(tk.Tk):
         if self.can("users"):
             m.add_command(label="کاربران و دسترسی‌ها", command=lambda: self.nav("users"))
         m.add_separator()
+        m.add_command(label="ذخیره‌ی تغییرات این کامپیوتر در فایل (بدون اینترنت)", command=lambda: TransferDialog(self))
+        if is_admin(self.user):
+            m.add_command(label="اعمال فایل تغییرات کامپیوتر دیگر…", command=lambda: import_transfer(self))
+            m.add_command(label="بررسی نسخه‌ی جدید برنامه", command=lambda: self.update_bar.check(quiet=False))
+        m.add_separator()
         m.add_command(label="خروج / عوض کردن کاربر", command=self.logout)
         w = self.user_lbl
         m.tk_popup(w.winfo_rootx(), w.winfo_rooty() + w.winfo_height())
@@ -1318,8 +1327,30 @@ class App(tk.Tk):
         self.db.user = self.local["user_name"]
         self.refresh()
 
+    def on_net_state(self):
+        off = _NET["ok"] is False
+        if off and not self.local.get("offline_since"):
+            self.local["offline_since"] = now_iso()
+            save_local(self.local)
+        elif not off and self.local.get("offline_since"):
+            self.local.pop("offline_since", None)
+            save_local(self.local)
+            self.toast("✓ اینترنت وصل شد؛ تغییرات با Google Drive همگام می‌شوند")
+        if off:
+            if not self.off_badge.winfo_manager():
+                self.off_badge.pack(side="right", padx=(8, 0))
+                self.off_btn.pack(side="right", padx=(6, 0))
+        else:
+            self.off_badge.pack_forget()
+            self.off_btn.pack_forget()
+        self.update_sync_status()
+
     def sync_tick(self):
         """every 30 s: if another computer's journal changed (Drive synced something), reload"""
+        check_internet_bg(self)
+        if (datetime.datetime.now() - getattr(self, "_upd_checked", datetime.datetime.now())).total_seconds() > 6 * 3600:
+            self._upd_checked = datetime.datetime.now()
+            self.update_bar.check()
         try:
             if self.db.changed_elsewhere() and not self.grab_current():
                 self.db.reload()
@@ -1433,6 +1464,10 @@ class App(tk.Tk):
         for w in (self.sync_dot, self.sync_lbl):
             w.bind("<Button-1>", lambda e: SyncWindow(self))
         ttk.Button(sf, text="⟳ همگام‌سازی", style="Small.TButton", command=self.sync_now).pack(side="right")
+        self.off_badge = tk.Label(sf, text=" ⚠ آفلاین ", bg="#B3261E", fg="white", font=self.F["bold"], cursor="hand2")
+        self.off_badge.bind("<Button-1>", lambda e: SyncWindow(self))
+        self.off_btn = ttk.Button(sf, text="تغییرات در فایل", style="Small.TButton",
+                                  command=lambda: TransferDialog(self))
         # user box (left)
         ub = tk.Frame(inner, bg=W)
         ub.pack(side="left")
@@ -1492,6 +1527,10 @@ class App(tk.Tk):
         self.toast_undo = tk.Label(self.toast_bar, text="لغو", bg="#2F2A26", fg="#F2B880", font=self.F["head"],
                                    cursor="hand2", padx=12)
         self._toast_job = None
+        self.update_bar = UpdateBar(self)
+        self.after(4000, self.update_bar.check)
+        self._upd_checked = datetime.datetime.now()
+        self.after(1500, lambda: check_internet_bg(self))
         self.build_sidebar()
         # persistent sections
         self.home = HomeSection(self, self.area)
@@ -5069,6 +5108,18 @@ class SyncWindow(tk.Toplevel):
         ttk.Button(bar, text="⟳ همگام‌سازی", style="Accent.TButton", command=self.sync).pack(side="right")
         ttk.Button(bar, text="گزارش فعالیت", command=lambda: ActivityWindow(app)).pack(side="right", padx=8)
         ttk.Button(bar, text="بستن", command=self.destroy).pack(side="left")
+        tr = ttk.LabelFrame(m, text=" وقتی اینترنت نیست: انتقال دستی تغییرات ", padding=8)
+        tr.pack(fill="x", pady=(10, 0))
+        trb = ttk.Frame(tr)
+        trb.pack(anchor="e")
+        ttk.Button(trb, text="ذخیره‌ی تغییرات این کامپیوتر در فایل…", command=lambda: TransferDialog(app)).pack(side="right")
+        b2 = ttk.Button(trb, text="اعمال فایل تغییرات کامپیوتر دیگر…", command=lambda: (import_transfer(app), self.fill()))
+        b2.pack(side="right", padx=8)
+        if not is_admin(app.user):
+            b2.configure(state="disabled")
+        tk.Label(tr, text="روی کامپیوتر بدون اینترنت فایل را بسازید، به کامپیوتری که اینترنت دارد ببرید و آنجا «اعمال» را بزنید "
+                          "(فقط مدیر کل). وقتی اینترنت آن کامپیوتر هم برگشت، چیزی دو بار حساب نمی‌شود.",
+                 bg=P["white"], fg=P["muted"], font=app.F["small"], justify="right", wraplength=520).pack(anchor="e", pady=(6, 0))
         tk.Label(m, text="هر کامپیوتر کارهایش را در فایل خودش داخل پوشه‌ی Google Drive می‌نویسد. «آخرین کار ثبت‌شده»\n"
                          "یعنی آخرین تغییری که از آن کامپیوتر به این کامپیوتر رسیده است. اگر روی کامپیوتر دیگری کاری\n"
                          "کرده‌اید و اینجا نیامده، روی آن کامپیوتر Google Drive را چک کنید (باید باز و وصل باشد).",
@@ -8771,6 +8822,386 @@ class NewPerfumesPage(Page):
                                        for it in items], note="عطرهای جدید از سایت")
         self.refresh_lists()
         self.app.toast("✓ %d عطر جدید اضافه شد" % len(done))
+
+
+# --------------------------------------------------------------------------- internet state (3.3)
+_NET = {"ok": None, "t": None, "busy": False}
+
+
+def internet_ok(timeout=4):
+    """True if Google (Drive) or another big host answers on 443"""
+    import socket
+    for host in ("www.googleapis.com", "drive.google.com", "www.google.com", "1.1.1.1"):
+        try:
+            with socket.create_connection((host, 443), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def check_internet_bg(app):
+    """refresh _NET in a thread (never blocks the window)"""
+    if _NET["busy"]:
+        return
+    _NET["busy"] = True
+
+    def done(ok, err):
+        _NET.update(ok=bool(ok) if err is None else False, t=datetime.datetime.now(), busy=False)
+        try:
+            app.on_net_state()
+        except Exception:
+            pass
+    run_bg(app, internet_ok, done)
+
+
+# --------------------------------------------------------------------------- manual transfer of changes (3.3)
+TRANSFER_EXT = ".haalsync"
+
+
+def own_records(db, since_t=0.0):
+    out = []
+    try:
+        with open(db.own, "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if not ln.strip():
+                    continue
+                try:
+                    r = json.loads(ln)
+                except ValueError:
+                    continue
+                if (r.get("t") or 0) >= since_t:
+                    out.append(r)
+    except OSError:
+        pass
+    return out
+
+
+def write_transfer(db, path, since_t, user):
+    import gzip
+    recs = own_records(db, since_t)
+    data = {"app": "HaalStock", "kind": "changes", "version": VERSION, "pc": db.pc, "computer": computer_name(),
+            "user": user, "made": now_iso(), "since": since_t, "records": recs}
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+    return len(recs)
+
+
+_SQL_OK = re.compile(r"^\s*(INSERT|UPDATE|DELETE)\b", re.I)
+
+
+def read_transfer(db, path):
+    """-> (data, new records, already known count); raises ValueError for a wrong file"""
+    import gzip
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        raise ValueError("این فایل، فایل تغییرات برنامه‌ی موجودی نیست یا خراب است.")
+    if data.get("app") != "HaalStock" or data.get("kind") != "changes" or not isinstance(data.get("records"), list):
+        raise ValueError("این فایل، فایل تغییرات برنامه‌ی موجودی نیست.")
+    tables = set(TABLES)
+    new, known = [], 0
+    for r in data["records"]:
+        if not isinstance(r, dict) or not r.get("pc") or not r.get("seq") or not isinstance(r.get("ops"), list):
+            raise ValueError("ساختار فایل درست نیست.")
+        for op in r["ops"]:
+            sql = op[0] if isinstance(op, list) and op else ""
+            m = re.search(r"(?:INTO|UPDATE|FROM)\s+(\w+)", sql, re.I)
+            if not _SQL_OK.match(sql) or not m or m.group(1) not in tables:
+                raise ValueError("فایل دستور ناشناخته دارد و اعمال نمی‌شود.")
+        if (r["pc"], r["seq"]) in db.seen:
+            known += 1
+        else:
+            new.append(r)
+    return data, new, known
+
+
+def apply_transfer(db, data, new):
+    """write the new records as an extra journal of that computer; replay ignores them once the real one syncs"""
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    name = "journal-%s (انتقال دستی %s).jsonl" % (data["pc"], stamp)
+    with open(os.path.join(db.folder, name), "w", encoding="utf-8") as fh:
+        for r in new:
+            fh.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    db.reload()
+    return name
+
+
+class TransferDialog(Dialog):
+    """save this computer's changes into one file (to carry to a computer that has internet)"""
+
+    def __init__(self, app):
+        super().__init__(app, "ذخیره‌ی تغییرات در فایل")
+        off = app.local.get("offline_since")
+        ttk.Label(self.body, text="کارهایی که روی این کامپیوتر ثبت شده در یک فایل ذخیره می‌شود. فایل را (با فلش، پیام‌رسان…) "
+                                  "به کامپیوتری که اینترنت دارد ببرید و آنجا «اعمال فایل تغییرات» را بزنید.\n"
+                                  "اگر بعداً اینترنت همین کامپیوتر هم وصل شود، هیچ تغییری دو بار حساب نمی‌شود.",
+                  style="Muted.TLabel", wraplength=520, justify="right").grid(row=0, column=0, columnspan=2, sticky="e")
+        self.r = 1
+        self.v = tk.StringVar(value="off" if off else "day")
+        opts = []
+        if off:
+            opts.append(("off", "از وقتی اینترنت قطع شد (%s)" % jdate(off, True)))
+        opts += [("day", "۲۴ ساعت گذشته"), ("week", "۷ روز گذشته"), ("all", "همه‌ی کارهای این کامپیوتر")]
+        f = ttk.Frame(self.body)
+        for k, t in opts:
+            ttk.Radiobutton(f, text=t, value=k, variable=self.v).pack(anchor="e")
+        self.row("کدام کارها:", f)
+        self.buttons("ذخیره‌ی فایل…", self.ok)
+        self.place()
+
+    def ok(self):
+        now = datetime.datetime.now()
+        k = self.v.get()
+        if k == "off":
+            try:
+                since = datetime.datetime.strptime(self.app.local["offline_since"][:19], "%Y-%m-%d %H:%M:%S")
+                since -= datetime.timedelta(hours=1)
+            except (KeyError, ValueError):
+                since = now - datetime.timedelta(days=1)
+            st = since.timestamp()
+        elif k == "day":
+            st = (now - datetime.timedelta(days=1)).timestamp()
+        elif k == "week":
+            st = (now - datetime.timedelta(days=7)).timestamp()
+        else:
+            st = 0.0
+        n = len(own_records(self.db, st))
+        if not n:
+            return self.err("در این بازه کاری روی این کامپیوتر ثبت نشده.")
+        p = filedialog.asksaveasfilename(parent=self, defaultextension=TRANSFER_EXT,
+                                         initialfile="تغییرات-%s-%s%s" % (computer_name(), now.strftime("%Y%m%d-%H%M"),
+                                                                          TRANSFER_EXT),
+                                         filetypes=[("تغییرات برنامه‌ی موجودی", "*" + TRANSFER_EXT)])
+        if not p:
+            return
+        n = write_transfer(self.db, p, st, self.app.user_name())
+        self.destroy()
+        messagebox.showinfo(APP_TITLE, "%d تغییر در این فایل ذخیره شد:\n%s\n\nحالا فایل را به کامپیوتر دیگر ببرید و آنجا از "
+                                       "«همگام‌سازی» ← «اعمال فایل تغییرات» بدهید." % (n, p), parent=self.app)
+
+
+def import_transfer(app):
+    if not is_admin(app.user):
+        return messagebox.showwarning(APP_TITLE, "اعمال فایل تغییرات فقط با حساب مدیر کل ممکن است.", parent=app)
+    p = filedialog.askopenfilename(parent=app, title="فایل تغییرات",
+                                   filetypes=[("تغییرات برنامه‌ی موجودی", "*" + TRANSFER_EXT), ("همه", "*.*")])
+    if not p:
+        return
+    try:
+        data, new, known = read_transfer(app.db, p)
+    except ValueError as e:
+        return messagebox.showerror(APP_TITLE, str(e), parent=app)
+    if data.get("pc") == app.db.pc:
+        return messagebox.showinfo(APP_TITLE, "این فایل از همین کامپیوتر ذخیره شده؛ لازم نیست اینجا اعمال شود.", parent=app)
+    if not new:
+        return messagebox.showinfo(APP_TITLE, "همه‌ی %d تغییر این فایل قبلاً به این برنامه رسیده؛ چیز تازه‌ای ندارد." % known,
+                                   parent=app)
+    ts = sorted(r.get("ts") or "" for r in new)
+    desc = "\n".join("• %s — %s" % (jdate(r.get("ts"), True), r.get("desc") or "") for r in new[:12])
+    if not messagebox.askyesno(APP_TITLE, "از کامپیوتر «%s» (کاربر %s):\n%d تغییر تازه، از %s تا %s%s\n\n%s%s\n\nاعمال شود؟" % (
+            data.get("computer") or data["pc"], data.get("user") or "—", len(new), jdate(ts[0], True), jdate(ts[-1], True),
+            ("  (%d تای دیگر قبلاً رسیده بود)" % known) if known else "", desc, "\n…" if len(new) > 12 else ""), parent=app):
+        return
+    try:
+        apply_transfer(app.db, data, new)
+    except OSError as e:
+        return messagebox.showerror(APP_TITLE, "نوشتن در پوشه‌ی داده ممکن نشد:\n%s" % e, parent=app)
+    app.refresh()
+    app.toast("✓ %d تغییر از «%s» اعمال شد" % (len(new), data.get("computer") or data["pc"]))
+
+
+# --------------------------------------------------------------------------- update from GitHub (3.3)
+GITHUB_REPO = "aminbayat1383-hash/haal-stock"
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:4]) or (0,)
+
+
+def latest_release():
+    js = _http_json("https://api.github.com/repos/%s/releases/latest" % GITHUB_REPO, timeout=20)
+    return {"version": (js.get("tag_name") or "").lstrip("vV"), "notes": js.get("body") or "",
+            "url": js.get("html_url") or "", "assets": {a["name"]: a["browser_download_url"] for a in js.get("assets", [])}}
+
+
+def my_asset_name():
+    if L.IS_WIN:
+        return "HaalStock-Windows.zip"
+    if IS_MAC:
+        import platform
+        return "HaalStock-Mac-AppleSilicon.zip" if platform.machine() == "arm64" else "HaalStock-Mac-Intel.zip"
+    return None
+
+
+def download(url, dst, progress=None):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": "HaalStock/" + VERSION})
+    with urllib.request.urlopen(req, timeout=60) as r, open(dst, "wb") as out:
+        total = int(r.headers.get("Content-Length") or 0)
+        got = 0
+        while True:
+            chunk = r.read(1 << 16)
+            if not chunk:
+                break
+            out.write(chunk)
+            got += len(chunk)
+            if progress:
+                progress(got, total)
+    return dst
+
+
+def prepare_update(rel, progress=None):
+    """download + unpack the new version; returns a callable that swaps the program and restarts it"""
+    import tempfile
+    import zipfile
+    import subprocess
+    name = my_asset_name()
+    url = rel["assets"].get(name or "")
+    if not url:
+        raise RuntimeError("فایل نسخه‌ی جدید برای این سیستم در GitHub نیست.")
+    tmp = tempfile.mkdtemp(prefix="haalstock-update-")
+    z = download(url, os.path.join(tmp, name), progress)
+    pid = os.getpid()
+    if L.IS_WIN:
+        with zipfile.ZipFile(z) as zf:
+            exe = [n for n in zf.namelist() if n.lower().endswith(".exe")]
+            if not exe:
+                raise RuntimeError("داخل فایل دانلودشده برنامه‌ای نبود.")
+            new = zf.extract(exe[0], tmp)
+        target = sys.executable
+        if not os.access(os.path.dirname(target), os.W_OK):
+            raise RuntimeError("برنامه در پوشه‌ای است که اجازه‌ی نوشتن ندارد:\n%s\nبرنامه را به Desktop یا Documents "
+                               "منتقل کنید یا نسخه‌ی جدید را دستی از GitHub بگیرید." % os.path.dirname(target))
+        ps = os.path.join(tmp, "update.ps1")
+        q = lambda s: "'" + s.replace("'", "''") + "'"
+        with open(ps, "w", encoding="utf-8-sig") as fh:
+            fh.write("$p = %d\n$new = %s\n$target = %s\n" % (pid, q(new), q(target)))
+            fh.write("while (Get-Process -Id $p -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 400 }\n"
+                     "Start-Sleep -Milliseconds 800\n"
+                     "$ok = $false\n"
+                     "for ($i = 0; $i -lt 30; $i++) { try { Copy-Item -LiteralPath $new -Destination $target -Force "
+                     "-ErrorAction Stop; $ok = $true; break } catch { Start-Sleep -Seconds 1 } }\n"
+                     "if ($ok) { Start-Process -FilePath $target } else { Start-Process -FilePath $new }\n")
+
+        def go():
+            subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps],
+                             creationflags=0x08000000 | 0x00000200, close_fds=True)
+        return go
+    if IS_MAC:
+        subprocess.run(["ditto", "-x", "-k", z, tmp], check=True)
+        apps = [n for n in os.listdir(tmp) if n.endswith(".app")]
+        if not apps:
+            raise RuntimeError("داخل فایل دانلودشده برنامه‌ای نبود.")
+        new = os.path.join(tmp, apps[0])
+        app_path = os.path.abspath(os.path.join(os.path.dirname(sys.executable), "..", ".."))
+        if not app_path.endswith(".app"):
+            raise RuntimeError("مسیر برنامه پیدا نشد.")
+        sh = os.path.join(tmp, "update.sh")
+        with open(sh, "w", encoding="utf-8") as fh:
+            fh.write('#!/bin/sh\nwhile kill -0 %d 2>/dev/null; do sleep 0.5; done\nsleep 1\n'
+                     'APP="%s"\nNEW="%s"\n'
+                     'rm -rf "$APP.old"\n'
+                     'if mv "$APP" "$APP.old" && ditto "$NEW" "$APP"; then rm -rf "$APP.old"; '
+                     'else rm -rf "$APP"; mv "$APP.old" "$APP"; fi\n'
+                     'xattr -dr com.apple.quarantine "$APP" 2>/dev/null\nopen "$APP"\n' % (pid, app_path, new))
+
+        def go():
+            subprocess.Popen(["/bin/sh", sh], start_new_session=True, close_fds=True)
+        return go
+    raise RuntimeError("نصب خودکار فقط در نسخه‌ی ساخته‌شده‌ی ویندوز و مک کار می‌کند.")
+
+
+class UpdateBar(tk.Frame):
+    """«نسخه‌ی تازه آماده است» above the page; only the general manager installs"""
+
+    def __init__(self, app):
+        super().__init__(app.content, bg="#EAF2FB")
+        self.app, self.rel = app, None
+        self.lbl = tk.Label(self, text="", bg="#EAF2FB", fg="#1F4E79", font=app.F["base"], padx=12, pady=6)
+        self.lbl.pack(side="right")
+        self.btns = tk.Frame(self, bg="#EAF2FB")
+        self.btns.pack(side="left", padx=6)
+
+    def check(self, quiet=True):
+        if not getattr(sys, "frozen", False) and quiet:
+            return          # running from source: nothing to install
+        def done(rel, err):
+            if err or not rel:
+                if not quiet:
+                    messagebox.showwarning(APP_TITLE, "بررسی نسخه‌ی جدید ممکن نشد (اینترنت / GitHub).", parent=self.app)
+                return
+            if version_tuple(rel["version"]) > version_tuple(VERSION):
+                self.show(rel)
+            elif not quiet:
+                messagebox.showinfo(APP_TITLE, "برنامه به‌روز است (نسخه‌ی %s)." % VERSION, parent=self.app)
+        run_bg(self.app, latest_release, done)
+
+    def show(self, rel):
+        self.rel = rel
+        for w in self.btns.winfo_children():
+            w.destroy()
+        admin = is_admin(self.app.user)
+        self.lbl.configure(text="🎁 نسخه‌ی %s برنامه آماده است (نسخه‌ی شما %s)%s" % (
+            rel["version"], VERSION, "" if admin else " — مدیر کل باید نصبش کند"))
+        ttk.Button(self.btns, text="✕", style="Small.TButton", command=self.pack_forget).pack(side="left")
+        ttk.Button(self.btns, text="تغییرات", style="Small.TButton", command=self.notes).pack(side="left", padx=4)
+        if admin:
+            ttk.Button(self.btns, text="نصب", style="Accent.TButton", command=self.install).pack(side="left", padx=4)
+        if not self.winfo_manager():
+            self.pack(fill="x", before=self.app.area)
+
+    def notes(self):
+        w = tk.Toplevel(self.app)
+        w.title("تغییرات نسخه‌ی %s" % self.rel["version"])
+        w.configure(bg=P["white"])
+        t = tk.Text(w, width=90, height=28, font=self.app.F["base"], wrap="word", relief="flat", padx=12, pady=10)
+        t.tag_configure("r", justify="right")
+        t.insert("1.0", re.sub(r"\*\*|`", "", self.rel["notes"] or "—"), "r")
+        t.configure(state="disabled")
+        t.pack(fill="both", expand=True)
+        ttk.Button(w, text="بستن", command=w.destroy).pack(pady=8)
+
+    def install(self):
+        if not is_admin(self.app.user):
+            return
+        if not messagebox.askyesno(APP_TITLE, "نسخه‌ی %s دانلود و نصب شود؟\nبعد از دانلود برنامه بسته و دوباره باز می‌شود. "
+                                              "داده‌ها (در Google Drive) دست نمی‌خورند." % self.rel["version"], parent=self.app):
+            return
+        for w in self.btns.winfo_children():
+            w.configure(state="disabled")
+        self.lbl.configure(text="در حال دانلود نسخه‌ی %s…" % self.rel["version"])
+        st = {"txt": ""}
+
+        def prog(got, total):
+            st["txt"] = ("در حال دانلود نسخه‌ی %s… %d%%" % (self.rel["version"], got * 100 // total)) if total else \
+                "در حال دانلود… %.1f MB" % (got / 1048576.0)
+
+        def tick():
+            if st.get("done"):
+                return
+            if st["txt"]:
+                self.lbl.configure(text=st["txt"])
+            self.after(300, tick)
+        tick()
+
+        def done(go, err):
+            st["done"] = True
+            if err:
+                self.lbl.configure(text="نصب ممکن نشد")
+                for w in self.btns.winfo_children():
+                    w.configure(state="normal")
+                messagebox.showerror(APP_TITLE, "نصب نسخه‌ی جدید ممکن نشد:\n%s\n\nمی‌توانید از صفحه‌ی GitHub دستی دانلود کنید."
+                                     % err, parent=self.app)
+                L.open_path(self.rel["url"]) if self.rel.get("url") else None
+                return
+            go()
+            self.app.destroy()
+            os._exit(0)
+        run_bg(self, lambda: prepare_update(self.rel, prog), done)
 
 
 # --------------------------------------------------------------------------- uploaded files (3.2)
