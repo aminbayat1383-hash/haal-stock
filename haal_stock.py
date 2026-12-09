@@ -27,7 +27,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "3.4.2"
+VERSION = "3.5"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -211,6 +211,56 @@ def clean_code(v):
     if isinstance(v, float) and v.is_integer():
         v = int(v)
     return re.sub(r"\s+", "", str(v).translate(_DIGITS)).upper()
+
+
+_CODE_TOKEN = re.compile(r"^\s*(?:کد\s*[:：]?\s*)?([0-9]+|[A-Za-z]{0,3}[0-9]+)(?=\s*(?:$|[—–\-|:(،,]|\s))")
+
+
+def typed_code(text):
+    """the perfume code at the start of what was typed / written in a cell: «275», «۲۷۵», 275.0,
+    «275 — Dior Sauvage», «کد 275», «275-30». Never a part of a longer number (275 ≠ 1275)."""
+    if text is None:
+        return ""
+    if isinstance(text, (int, float)):
+        return clean_code(text)
+    m = _CODE_TOKEN.match(str(text).translate(_DIGITS).replace("\u200c", " "))
+    return clean_code(m.group(1)) if m else ""
+
+
+def search_hit(t, r, notes=True):
+    """list filter: a number typed is a code (exact or starting with it — 275 shows 275, 2750…, not 1275)
+    or a number inside the name; anything else is searched in code, brand, name (and notes)"""
+    code = L.norm_search(str(r["code"]))
+    if t.isdigit():
+        return code.startswith(t) or t in L.norm_search("%s %s" % (r["brand"] or "", r["name"] or ""))
+    return t in L.norm_search("%s %s %s %s" % (r["code"], r["brand"] or "", r["name"] or "",
+                                               (r.get("notes") or "") if notes else ""))
+
+
+class LabelMap(dict):
+    """label -> value, and .get() also accepts a bare code typed instead of the full label
+    («275» finds «275 — …», never «1275 — …»)."""
+
+    def get(self, key, default=None):
+        if key in self:
+            return dict.__getitem__(self, key)
+        c = typed_code(key)
+        if not c:
+            return default
+        for lb in self:
+            head = str(lb).split(" — ")[0].strip()
+            if clean_code(head) == c:
+                return dict.__getitem__(self, lb)
+        return default
+
+    def label_for(self, key):
+        if key in self:
+            return key
+        c = typed_code(key)
+        for lb in self:
+            if c and clean_code(str(lb).split(" — ")[0].strip()) == c:
+                return lb
+        return None
 
 
 # --------------------------------------------------------------------------- database
@@ -1487,9 +1537,9 @@ class App(tk.Tk):
         ("انبار", "عطرهای آماده", "ready", "ready"),
         ("انبار", "تستر فروشگاه", "testers", "testers"),
         ("انبار", "انبارگردانی", "count", "count"),
-        ("انبار", "ورود و خروج با اکسل", "bulk", "bulk"),
+        ("انبار", "ورود و خروج داده (اکسل)", "data", None),
         ("انبار", "مواد اولیه و ملزومات", "materials", "materials"),
-        ("گزارش‌ها", "گزارش فروش", "report", "reports"),
+        ("گزارش‌ها", "گزارش‌دهی", "report", None),
         ("گزارش‌ها", "گزارش فعالیت کاربران", "activity", "activity"),
         ("گزارش‌ها", "تاریخچه‌ی ثبت‌ها", "history", "undo"),
         ("گزارش‌ها", "فایل‌های واردشده", "files", "files"),
@@ -1665,7 +1715,7 @@ class App(tk.Tk):
         "edge": lambda app: EdgeEntryWindow(app), "receive": lambda app: ReceiveWindow(app),
         "planner": lambda app: OrderPlanner(app), "orders": lambda app: OrdersWindow(app),
         "count": lambda app: CountWindow(app), "materials": lambda app: MaterialsWindow(app),
-        "report": lambda app: SalesReportWindow(app), "activity": lambda app: ActivityWindow(app),
+        "report": lambda app: ReportsPage(app), "data": lambda app: DataCenterPage(app), "activity": lambda app: ActivityWindow(app),
         "history": lambda app: HistoryWindow(app), "tags": lambda app: TagsWindow(app),
         "suppliers": lambda app: SuppliersWindow(app), "users": lambda app: UsersPage(app),
         "settings": lambda app: SettingsDialog(app), "bulk": lambda app: BulkExcelPage(app),
@@ -1745,7 +1795,7 @@ class App(tk.Tk):
                ("مواد اولیه", "materials"), ("گزارش فروش", "report"), ("گزارش فعالیت", "activity"),
                ("تاریخچه‌ی ثبت‌ها", "history"), ("تگ‌ها", "tags"), ("ساپلایرها", "suppliers"), ("تنظیمات", "settings"),
                ("کاربران", "users"), ("امروز", "home"), ("موجودی", "stock"), ("ورود اکسل موجودی", "import_stock"),
-               ("ورود و خروج گروهی با اکسل", "bulk"), ("ادج گروهی با اکسل", "bulk"), ("عطرهای آماده", "ready"),
+               ("ورود و خروج داده با اکسل", "data"), ("ادج گروهی با اکسل", "data"), ("گزارش‌دهی و خروجی PDF", "report"), ("عطرهای آماده", "ready"),
                ("بسته‌بندی عطر آماده", "ready"), ("فایل‌های واردشده", "files"), ("عطر جدید", "newperf"),
                ("تعریف عطر جدید", "newperf"), ("عطرهای جدید سایت", "newperf"), ("تستر فروشگاه", "testers"),
                ("پر کردن تستر", "testers"), ("هزینه‌ی تسترها", "testers"))
@@ -1974,7 +2024,7 @@ PAGE_KEYS = {"SalesStartPage": "sales", "SalesImportWindow": "sales", "ManualSal
              "OrdersWindow": "orders", "CountWindow": "count", "MaterialsWindow": "materials",
              "SalesReportWindow": "report", "ActivityWindow": "activity", "HistoryWindow": "history",
              "TagsWindow": "tags", "SuppliersWindow": "suppliers", "UsersPage": "users", "SettingsDialog": "settings",
-             "BulkExcelPage": "bulk", "ReadyPage": "ready", "FilesPage": "files", "TesterPage": "testers", "NewPerfumesPage": "newperf"}
+             "BulkExcelPage": "data", "DataCenterPage": "data", "ReportsPage": "report", "ReadyPage": "ready", "FilesPage": "files", "TesterPage": "testers", "NewPerfumesPage": "newperf"}
 
 
 class Page(tk.Frame):
@@ -2354,8 +2404,8 @@ class StockSection(tk.Frame):
         self.menu_cols = ttk.Menubutton(vb, text="ستون‌ها", direction="below")
         self.menu_cols.pack(side="left")
         self.btn_export = ttk.Button(vb, text="خروجی اکسل", command=app.export_excel)
-        self.btn_import = ttk.Button(vb, text="ورود اکسل موجودی", command=app.import_stock)
-        self.btn_tmpl = ttk.Button(vb, text="فرمت اکسل موجودی", command=add_template_button(app))
+        self.btn_import = ttk.Button(vb, text="ورود و خروج داده…", command=lambda: DataCenterPage(app))
+        self.btn_tmpl = ttk.Button(vb, text="گزارش‌ها…", command=lambda: ReportsPage(app))
         self.btn_new = ttk.Button(vb, text="+ عطر جدید", command=lambda: NewPerfumeDialog(app))
         self.vb = vb
         # filters
@@ -2631,7 +2681,7 @@ class StockSection(tk.Frame):
                     continue
             elif not r["active"]:
                 continue
-            if t and t not in L.norm_search("%s %s %s %s" % (r["code"], r["brand"] or "", r["name"] or "", r["notes"] or "")):
+            if t and not search_hit(t, r):
                 continue
             if sup == "بدون ساپلایر" and r["supplier"]:
                 continue
@@ -2749,7 +2799,7 @@ PERM_DEFS = (
     ("prices", "قیمت‌ها و مبلغ‌ها", "see", "قیمت خرید، مبلغ سفارش‌ها، ارزش انبار و نمودار قیمت"),
     ("view_suppliers", "ساپلایرها", "see", "اسم و تلفن ساپلایر هر عطر"),
     ("export", "خروجی اکسل از لیست کامل", "see", "گرفتن فایل اکسل از کل جدول موجودی"),
-    ("reports", "گزارش فروش", "see", "گزارش فروش و ریز فروش امروز"),
+    ("reports", "گزارش‌ها", "see", "بخش «گزارش‌دهی»: فروش، مصرف، موجودی در تاریخ، پیش‌بینی و… با خروجی اکسل و PDF"),
     ("activity", "گزارش فعالیت کاربران", "see", "چه کسی چه کاری کرده"),
     ("files", "فایل‌های واردشده", "see", "لیست فایل‌هایی که به برنامه داده شده و باز کردن دوباره‌شان"),
     ("sales", "ثبت فروش روزانه", "do", "ورود PDF سایت و اکسل فروش حضوری"),
@@ -2760,7 +2810,7 @@ PERM_DEFS = (
     ("receive", "ورود کالا", "do", "رسیدن اویل، عطر و مواد اولیه"),
     ("orders", "سفارش به ساپلایر", "do", "سبد سفارش و سفارش‌های در راه"),
     ("count", "انبارگردانی و اصلاح موجودی", "do", "تغییر دستی موجودی و ورود اکسل موجودی"),
-    ("bulk", "ورود و خروج با اکسل", "do", "ثبت گروهی ادج، ورود، خروج و فروش با یک فایل اکسل"),
+    ("bulk", "ورود و خروج انبار با اکسل", "do", "در «ورود و خروج داده»: ثبت گروهی ادج، ورود، خروج و فروش با یک فایل اکسل"),
     ("materials", "مواد اولیه و ملزومات", "do", "شیشه، جعبه، الکل و…"),
     ("new_perfume", "تعریف عطر جدید", "do", "اضافه کردن عطر تازه (دستی یا از سایت)"),
     ("manage", "ویرایش عطر، تگ‌ها و ساپلایرها", "do", "تغییر اسم، تگ و ساپلایر عطرها و تعریف تگ و ساپلایر"),
@@ -3797,7 +3847,7 @@ def parse_bulk(app, path, default_op=None):
             else:
                 ln["err"] = "ماده‌ی «%s» در «مواد اولیه» تعریف نشده" % raw_item
         else:
-            code = clean_code(raw_item)
+            code = typed_code(raw_item) or clean_code(raw_item)
             if code not in perf:
                 ln["err"] = "کد «%s» در برنامه نیست" % raw_item
             else:
@@ -3853,17 +3903,18 @@ def bulk_effects(app, lines):
 
 class BulkExcelPage(Page):
     """one Excel sheet for many ins and outs at once: edging, receiving, outs/waste, sales, materials"""
-    KEY = "bulk"
+    KEY = "data"
 
-    def __init__(self, app, default_op=None):
+    def __init__(self, app, default_op=None, path=None):
         super().__init__(app)
         self.app, self.db = app, app.db
-        self.title("ورود و خروج گروهی با اکسل")
+        self.title("ورود و خروج انبار با اکسل")
         self.lines, self.errors, self.path = [], [], None
         m = ttk.Frame(self, padding=14, style="App.TFrame")
         m.pack(fill="both", expand=True)
         c1 = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
-        c1.pack(fill="x")
+        if not path:
+            c1.pack(fill="x")
         i1 = tk.Frame(c1, bg=P["white"])
         i1.pack(fill="x", padx=14, pady=10)
         tk.Label(i1, text="۱) فرمت اکسل را بگیرید و پر کنید", bg=P["white"], fg=P["brown"], font=app.F["head"]).pack(anchor="e")
@@ -3884,7 +3935,8 @@ class BulkExcelPage(Page):
         i2.pack(fill="both", expand=True, padx=14, pady=10)
         hb = tk.Frame(i2, bg=P["white"])
         hb.pack(fill="x")
-        tk.Label(hb, text="۲) فایل پرشده را وارد کنید و بررسی کنید", bg=P["white"], fg=P["brown"], font=app.F["head"]).pack(side="right")
+        tk.Label(hb, text="بررسی فایل" if path else "۲) فایل پرشده را وارد کنید و بررسی کنید", bg=P["white"], fg=P["brown"],
+                 font=app.F["head"]).pack(side="right")
         ttk.Button(hb, text="انتخاب فایل اکسل…", style="Accent.TButton", command=self.pick).pack(side="left")
         self.drop = tk.Label(i2, text="یا فایل را اینجا بکشید و رها کنید", bg=P["app"], fg=P["muted"], font=app.F["small"],
                              relief="groove", bd=1)
@@ -3899,11 +3951,13 @@ class BulkExcelPage(Page):
         self.tv.tag_configure("err", background=P["err_bg"], foreground=P["err"])
         self.tv.tag_configure("neg", foreground=P["err"])
         bar = ttk.Frame(m, style="App.TFrame")
-        bar.pack(fill="x", pady=(10, 0))
+        bar.pack(fill="x", pady=(10, 0), side="bottom", before=c2)
         self.ok_btn = ttk.Button(bar, text="ثبت همه", style="Accent.TButton", command=self.apply, state="disabled")
         self.ok_btn.pack(side="left")
         ttk.Button(bar, text="انصراف", command=self.destroy).pack(side="left", padx=8)
         ttk.Button(bar, text="دوباره خواندن فایل", command=lambda: self.path and self.load(self.path)).pack(side="left")
+        if path:
+            self.after(50, lambda: self.load(path))
 
     def default_op(self):
         return {n: k for k, n, _, _ in BULK_OPS}.get(self.op.get())
@@ -3915,7 +3969,7 @@ class BulkExcelPage(Page):
         if not p:
             return
         try:
-            write_bulk_template(self.app, p, full, self.op.get() if full else "")
+            tpl_bulk(self.app, p, full)
         except Exception as e:
             return messagebox.showerror(self.title(), "ساخت فایل ممکن نشد:\n%s" % e, parent=self)
         L.open_path(p)
@@ -6101,7 +6155,7 @@ class RowFixDialog(Dialog):
         self.r += 1
         rows = sorted(win.app.rows, key=lambda x: code_key(x["code"]))
         self.labels = [item_label(x) for x in rows]
-        self.by_label = {item_label(x): x["code"] for x in rows}
+        self.by_label = LabelMap((item_label(x), x["code"]) for x in rows)
         self.item = tk.StringVar(value=item_label(r["perfume"]) if r["perfume"] else "")
         self.cb = ttk.Combobox(self.body, textvariable=self.item, values=self.labels[:300], width=46, justify="right")
         Suggest(self.cb, self.item, lambda: self.labels, width=480)
@@ -6122,7 +6176,7 @@ class RowFixDialog(Dialog):
         if e.keysym in ("Up", "Down", "Return", "Escape"):
             return
         t = L.norm_search(self.item.get())
-        self.cb.configure(values=[x for x in self.labels if t in L.norm_search(x)][:300] if t else self.labels[:300])
+        self.cb.configure(values=Suggest.rank(self.labels, self.item.get(), 300) if t else self.labels[:300])
 
     def ok(self):
         code = self.by_label.get(self.item.get())
@@ -6290,7 +6344,7 @@ class ManualSaleWindow(Page):
         f.pack(fill="x")
         rows = sorted([r for r in app.rows], key=lambda x: code_key(x["code"]))
         self.labels = [item_label(x) for x in rows]
-        self.by_label = {item_label(x): x["code"] for x in rows}
+        self.by_label = LabelMap((item_label(x), x["code"]) for x in rows)
         ttk.Label(f, text="عطر:").grid(row=0, column=7, sticky="e")
         self.item = tk.StringVar()
         self.cb = ttk.Combobox(f, textvariable=self.item, values=self.labels[:300], width=40, justify="right")
@@ -6329,7 +6383,7 @@ class ManualSaleWindow(Page):
         ttk.Button(bar, text="ثبت و کم کردن از موجودی", style="Accent.TButton", command=self.apply).pack(side="left")
         ttk.Button(bar, text="انصراف", command=self.destroy).pack(side="left", padx=8)
         ttk.Button(bar, text="حذف ردیف", command=self.remove).pack(side="right")
-        ttk.Button(bar, text="فروش گروهی از اکسل…", command=lambda: BulkExcelPage(app, default_op="sale")).pack(side="right", padx=8)
+        ttk.Button(bar, text="فروش گروهی از اکسل…", command=lambda: DataCenterPage(app, "ops", op="فروش")).pack(side="right", padx=8)
         fit_geometry(self, 1000, 560, 60, 40)
         self.cb.focus_set()
         r = {x["code"]: x for x in app.rows}.get(prefill) if prefill else None
@@ -6341,7 +6395,7 @@ class ManualSaleWindow(Page):
         if e.keysym in ("Up", "Down", "Return", "Escape"):
             return
         t = L.norm_search(self.item.get())
-        self.cb.configure(values=[x for x in self.labels if t in L.norm_search(x)][:300] if t else self.labels[:300])
+        self.cb.configure(values=Suggest.rank(self.labels, self.item.get(), 300) if t else self.labels[:300])
 
     def add(self):
         code = self.by_label.get(self.item.get())
@@ -6587,7 +6641,7 @@ class StockImportWindow(tk.Toplevel):
         items, warn, seen = [], [], set()
         for i, r in enumerate(rows[hi + 1:], start=hi + 2):
             get = lambda k: (r[C[k]] if C[k] is not None and C[k] < len(r) else None)
-            code = clean_code(get("code"))
+            code = typed_code(get("code")) or clean_code(get("code"))
             if not code:
                 continue
             if code in seen:
@@ -6800,16 +6854,24 @@ class Suggest:
         if not t:
             return []
         exact, starts, word, other = [], [], [], []
+        digits = t.isdigit()
         for lb in labels:
+            parts = str(lb).split(" — ", 1)
+            head = L.norm_search(parts[0].split(":")[-1])
+            rest = L.norm_search(parts[1]) if len(parts) > 1 else ""
             n = L.norm_search(lb)
-            if t not in n:
-                continue
-            head = n.split(" — ")[0].split(":")[-1].strip()
             if head == t:
                 exact.append(lb)
-            elif n.startswith(t) or head.startswith(t):
+            elif head.startswith(t):
                 starts.append(lb)
-            elif (" " + t) in n:
+            elif digits:
+                # «275» is a code: never «1275»; but a number inside the name («Purpose 50», «540») is fine
+                if t in rest:
+                    other.append(lb)
+                continue
+            elif t not in n:
+                continue
+            elif n.startswith(t) or (" " + t) in str(lb).lower():
                 word.append(lb)
             else:
                 other.append(lb)
@@ -7187,7 +7249,7 @@ class ReceiveWindow(Page):
         ttk.Button(bar, text="حذف ردیف", command=self.remove).pack(side="right")
         ttk.Button(bar, text="از فایل اکسل…", command=self.from_excel).pack(side="right", padx=8)
         ttk.Button(bar, text="فرمت اکسل ورود کالا", command=self.template).pack(side="right")
-        ttk.Button(bar, text="ورود و خروج گروهی (اکسل)…", command=lambda: BulkExcelPage(app, default_op="oil_in")).pack(
+        ttk.Button(bar, text="ورود و خروج گروهی (اکسل)…", command=lambda: DataCenterPage(app, "receive")).pack(
             side="right", padx=8)
         self.sum = ttk.Label(m, text="", style="App.TLabel")
         self.sum.pack(anchor="e", pady=(6, 0))
@@ -7201,7 +7263,7 @@ class ReceiveWindow(Page):
             self.pick_item("%s (اویل)" % item_label(r))
 
     def build_items(self):
-        self.items = {}
+        self.items = LabelMap()
         labels = []
         for r in sorted(self.app.rows, key=lambda r: code_key(r["code"])):
             for kind, sfx in (("oil", "(اویل)"), ("edged", "(ادج‌شده)")):
@@ -7237,7 +7299,7 @@ class ReceiveWindow(Page):
         t = str(text or "").strip()
         if t in self.items:
             return self.items[t]
-        code = clean_code(t.split("—")[0].split(" ")[0]) if t else ""
+        code = (typed_code(t) or clean_code(t.split("—")[0].split(" ")[0])) if t else ""
         rows = {r["code"]: r for r in self.app.rows}
         if code in rows:
             k = "edged" if ("ادج" in kind_hint or "آماده" in kind_hint) else "oil"
@@ -7283,22 +7345,19 @@ class ReceiveWindow(Page):
                                          filetypes=[("Excel", "*.xlsx")])
         if not p:
             return
-        import openpyxl
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "ورود کالا"
-        ws.append(["کد یا اسم کالا", "نوع (اویل / ادج‌شده / ماده)", "مقدار", "قیمت واحد", "ساپلایر"])
-        ws.append([24, "اویل", 250, 1500, ""])
-        ws.append(["والف ۵۰", "ماده", 500, 4000, ""])
-        _xl_style(ws, 1, 5, [26, 24, 12, 14, 18])
-        wb.save(p)
+        tpl_receive(self.app, p, False)
         L.open_path(p)
 
     def from_excel(self):
         p = filedialog.askopenfilename(parent=self, filetypes=[("Excel", "*.xlsx *.xls *.csv")])
-        if not p:
-            return
-        rows = read_table(p)
+        if p:
+            self.load_excel(p)
+
+    def load_excel(self, p):
+        try:
+            rows = read_table(p)
+        except Exception as e:
+            return messagebox.showerror(self.title(), "خواندن فایل ممکن نشد:\n%s" % e, parent=self)
         hi, h = find_header(rows, ["مقدار"])
         if hi is None:
             return messagebox.showerror(self.title(), "ستون «مقدار» پیدا نشد. از «فرمت اکسل ورود کالا» استفاده کنید.", parent=self)
@@ -7621,7 +7680,7 @@ class EdgeEntryWindow(Page):
         ttk.Button(bar, text="ثبت همه", style="Accent.TButton", command=self.apply).pack(side="left")
         ttk.Button(bar, text="انصراف", command=self.destroy).pack(side="left", padx=8)
         ttk.Button(bar, text="لیست برای کارگاه (اکسل)", command=self.export).pack(side="left", padx=8)
-        ttk.Button(bar, text="ادج گروهی از اکسل…", command=lambda: BulkExcelPage(app, default_op="edge")).pack(side="left")
+        ttk.Button(bar, text="ادج گروهی از اکسل…", command=lambda: DataCenterPage(app, "ops", op="ادج")).pack(side="left")
         ttk.Button(bar, text="حذف ردیف", command=self.remove).pack(side="right")
         n = len(edge_candidates(app))
         self.sug_btn = ttk.Button(bar, text="+ پیشنهادهای برنامه (%d عطر)" % n, command=self.add_suggestions)
@@ -7837,7 +7896,7 @@ class OrderPlanner(Page):
     def build_items(self):
         self.perf = {r["code"]: r for r in self.app.rows}
         self.mats = {m_["id"]: m_ for m_ in material_rows(self.db)}
-        self.items = {}
+        self.items = LabelMap()
         for r in sorted(self.app.rows, key=lambda r: code_key(r["code"])):
             if r["active"]:
                 self.items[item_label(r)] = r["code"]
@@ -7931,7 +7990,7 @@ class OrderPlanner(Page):
         if e.keysym in ("Up", "Down", "Return", "Escape"):
             return
         t = L.norm_search(self.item.get())
-        self.cb.configure(values=[x for x in self.labels if t in L.norm_search(x)][:300] if t else self.labels[:300])
+        self.cb.configure(values=Suggest.rank(self.labels, self.item.get(), 300) if t else self.labels[:300])
 
     def add_items(self, pairs, desc):
         """pairs: [(item, qty or None)]; existing lines keep their quantity unless a new one is given"""
@@ -7950,7 +8009,7 @@ class OrderPlanner(Page):
         lb = self.item.get()
         it = self.items.get(lb)
         if not it:
-            c = clean_code(lb)
+            c = typed_code(lb)
             it = c if c in self.perf else None
         if not it:
             return messagebox.showwarning(self.title(), "از لیست انتخاب کنید (کد یا اسم را تایپ کنید).", parent=self)
@@ -8251,7 +8310,7 @@ class OrderPicker(tk.Toplevel):
                 continue
             if s not in ("همه", "بدون ساپلایر") and r["supplier"] != s:
                 continue
-            if t and t not in L.norm_search("%s %s %s" % (r["code"], r["brand"] or "", r["name"] or "")):
+            if t and not search_hit(t, r, notes=False):
                 continue
             if c == "پیشنهاد سفارش دارد" and not r["suggest"] > 0:
                 continue
@@ -8458,8 +8517,7 @@ class CountWindow(Page):
         bar.pack(fill="x", pady=(10, 0))
         ttk.Button(bar, text="ثبت انبارگردانی", style="Accent.TButton", command=self.apply).pack(side="left")
         ttk.Button(bar, text="برگه‌ی شمارش (اکسل)", command=self.sheet).pack(side="left", padx=8)
-        ttk.Button(bar, text="ورود اکسل موجودی…", command=app.import_stock).pack(side="left")
-        ttk.Button(bar, text="فرمت اکسل موجودی", command=add_template_button(app)).pack(side="left", padx=8)
+        ttk.Button(bar, text="انبارگردانی با اکسل…", command=lambda: DataCenterPage(app, "count")).pack(side="left")
         self.sum = ttk.Label(bar, text="", style="App.TLabel")
         self.sum.pack(side="right")
         self.fill()
@@ -8473,7 +8531,7 @@ class CountWindow(Page):
                 continue
             if self.fs.get() != "همه" and r["supplier"] != self.fs.get():
                 continue
-            if t and t not in L.norm_search("%s %s %s" % (r["code"], r["brand"] or "", r["name"] or "")):
+            if t and not search_hit(t, r, notes=False):
                 continue
             if self.only.get() and r["code"] not in self.counted:
                 continue
@@ -9700,7 +9758,7 @@ class TesterPage(Page):
         f.pack(fill="x")
         rows = sorted(app.rows, key=lambda x: code_key(x["code"]))
         self.labels = [item_label(x) for x in rows]
-        self.by_label = {item_label(x): x["code"] for x in rows}
+        self.by_label = LabelMap((item_label(x), x["code"]) for x in rows)
         ttk.Label(f, text="عطر:").grid(row=0, column=7, sticky="e")
         self.item = tk.StringVar()
         self.cb = ttk.Combobox(f, textvariable=self.item, values=self.labels[:300], width=36, justify="right")
@@ -10107,7 +10165,7 @@ class ReadyPage(Page):
         f.pack(fill="x")
         rows = sorted(app.rows, key=lambda x: code_key(x["code"]))
         self.labels = [item_label(x) for x in rows]
-        self.by_label = {item_label(x): x["code"] for x in rows}
+        self.by_label = LabelMap((item_label(x), x["code"]) for x in rows)
         ttk.Label(f, text="عطر:").grid(row=0, column=7, sticky="e")
         self.item = tk.StringVar()
         self.cb = ttk.Combobox(f, textvariable=self.item, values=self.labels[:300], width=36, justify="right")
@@ -10229,7 +10287,7 @@ class ReadyPage(Page):
             rc = ready_counts(r)
             if self.only.get() and not rc:
                 continue
-            if t and t not in L.norm_search("%s %s %s" % (r["code"], r["brand"] or "", r["name"] or "")):
+            if t and not search_hit(t, r, notes=False):
                 continue
             out.append((r, rc))
         return out
@@ -10276,6 +10334,1853 @@ class ReadyPage(Page):
 
 
 # --------------------------------------------------------------------------- automatic daily backup
+# =========================================================================== reports (3.5)
+def _rc(key, label, kind="text", w=1.0, need=None, on=True, total=False):
+    """report column. kind: text, code, num (count), g (grams), money, pct, date, days"""
+    return dict(key=key, label=label, kind=kind, w=w, need=need, on=on, total=total)
+
+
+SALES_GROUPS = ("عطر", "حجم", "روز", "ماه", "کانال", "برند", "ساپلایر", "تگ")
+
+
+def _iso_range(p):
+    a = (parse_jdate(p.get("d0") or "") or "2000-01-01 00:00:00")[:10] + " 00:00:00"
+    b = (parse_jdate(p.get("d1") or "") or "2100-01-01 00:00:00")[:10] + " 23:59:59"
+    return a, b
+
+
+def _perf_map(app):
+    return {r["code"]: r for r in app.rows}
+
+
+def _pname(r):
+    return ("%s %s" % (r["brand"] or "", r["name"] or "")).strip() if r else ""
+
+
+def _channel_of(m, bkind):
+    c = m["channel"] or {"sale_site": "site", "sale_shop": "shop", "sale_manual": "manual"}.get(bkind, "")
+    if c == "site":
+        return "سایت"
+    if c == "shop":
+        return "حضوری"
+    if c.startswith("manual"):
+        return "دستی" + ((": " + c.split(":", 1)[1]) if ":" in c else "")
+    return "—"
+
+
+def report_sale_lines(app, p):
+    """every sale / return line in the period (after the channel and kind filters)"""
+    db = app.db
+    a, b = _iso_range(p)
+    perf = _perf_map(app)
+    want = p.get("channel") or "همه"
+    kind = p.get("kind") or "همه"
+    out = []
+    for m in db.q("SELECT m.*, b.kind bkind FROM movements m JOIN batches b ON b.id=m.batch WHERE b.undone=0 "
+                  "AND COALESCE(m.undone,0)=0 AND m.ts BETWEEN ? AND ? "
+                  "AND m.kind IN ('sale_site','sale_shop','sale_manual','return') ORDER BY m.ts, m.id", (a, b)):
+        ch = _channel_of(m, m["bkind"])
+        if want != "همه" and not ch.startswith(want):
+            continue
+        sign = -1 if m["kind"] == "return" else 1
+        if kind == "فقط فروش" and sign < 0 or kind == "فقط برگشت" and sign > 0:
+            continue
+        v = str(m["volume"] or "")
+        mm = re.search(r"(\d+)", v.translate(_DIGITS))
+        vol = int(mm.group(1)) if mm else None
+        body = "body" in v.lower() or "بادی" in v
+        g = -(m["edged"] or 0)
+        pr = perf.get(m["code"])
+        if m["ready"] and pr and vol:
+            g = db.usage(pr, vol, body) * sign * (m["qty"] or 0)
+        out.append(dict(m=m, code=m["code"], p=pr, ch=ch, vol=vol, body=body, sign=sign, qty=sign * (m["qty"] or 0),
+                        grams=g, key=size_key(vol, body), ts=m["ts"]))
+    return out
+
+
+def _row_filter(app, p):
+    """supplier / tag / search filter for rows that belong to one perfume"""
+    sup, tag = p.get("supplier") or "همه", p.get("tag") or "همه"
+    t = L.norm_search(p.get("search") or "") if (p.get("search") or "").strip() else ""
+    perf = _perf_map(app)
+
+    def ok(code):
+        r = perf.get(code)
+        if r is None:
+            return not (sup != "همه" or tag != "همه" or t)
+        if sup != "همه" and (r["supplier"] or "بدون ساپلایر") != sup:
+            return False
+        if tag != "همه" and tag not in [x["name"] for x in r["tags"]]:
+            return False
+        if t and not search_hit(t, r, notes=False):
+            return False
+        return True
+    return ok
+
+
+def _perf_cols(sup=True):
+    cols = [_rc("code", "کد", "code", 0.6), _rc("name", "عطر", "text", 2.6)]
+    if sup:
+        cols.append(_rc("supplier", "ساپلایر", "text", 1.0, need="view_suppliers", on=False))
+    return cols
+
+
+def _perf_vals(r, code):
+    return dict(code=code, name=_pname(r) if r else "", supplier=(r["supplier"] if r else "") or "",
+                brand=(r["brand"] if r else "") or "")
+
+
+# ---- sales
+def rep_sales(app, p):
+    grp = p.get("group") or "عطر"
+    ok = _row_filter(app, p)
+    perf = _perf_map(app)
+    lines = [x for x in report_sale_lines(app, p) if ok(x["code"])]
+    agg = {}
+
+    def keys_of(x):
+        if grp == "عطر":
+            return [x["code"]]
+        if grp == "حجم":
+            return [vol_text(x["vol"], x["body"]) or "نامشخص"]
+        if grp == "روز":
+            return [jdate(x["ts"])]
+        if grp == "ماه":
+            return [jdate(x["ts"])[:7]]
+        if grp == "کانال":
+            return [x["ch"]]
+        if grp == "برند":
+            return [((x["p"]["brand"] if x["p"] else "") or "بدون برند").strip()]
+        if grp == "ساپلایر":
+            return [(x["p"]["supplier"] if x["p"] else "") or "بدون ساپلایر"]
+        if grp == "تگ":
+            return [t["name"] for t in (x["p"]["tags"] if x["p"] else [])] or ["بدون تگ"]
+        return ["—"]
+
+    for x in lines:
+        for k in keys_of(x):
+            d = agg.get(k)
+            if d is None:
+                d = agg[k] = dict(key=k, bottles=0.0, returns=0.0, grams=0.0, perfumes=set(),
+                                  **{"s" + sk: 0.0 for sk, _ in SIZE_KEYS})
+            d["grams"] += x["grams"]
+            d["perfumes"].add(x["code"])
+            if x["sign"] < 0:
+                d["returns"] += -x["qty"]
+            d["bottles"] += x["qty"]
+            if x["key"]:
+                d["s" + x["key"]] += x["qty"]
+    if grp == "عطر" and p.get("zero"):
+        for r in app.rows:
+            if r["active"] and r["code"] not in agg and ok(r["code"]):
+                agg[r["code"]] = dict(key=r["code"], bottles=0.0, returns=0.0, grams=0.0, perfumes=set(),
+                                      **{"s" + sk: 0.0 for sk, _ in SIZE_KEYS})
+    tot_g = sum(d["grams"] for d in agg.values()) or 0
+    rows = []
+    for d in agg.values():
+        row = dict(bottles=d["bottles"], returns=d["returns"], grams=d["grams"], nperf=len(d["perfumes"]),
+                   pct=(100.0 * d["grams"] / tot_g) if tot_g else 0.0, **{"s" + sk: d["s" + sk] for sk, _ in SIZE_KEYS})
+        if grp == "عطر":
+            row.update(_perf_vals(perf.get(d["key"]), d["key"]))
+            row["brand"] = (perf[d["key"]]["brand"] if d["key"] in perf else "") or ""
+        else:
+            row["group"] = jmonth_label(d["key"]) if grp == "ماه" else d["key"]
+            row["_sort"] = d["key"]
+        rows.append(row)
+    if grp in ("روز", "ماه"):
+        rows.sort(key=lambda r: r["_sort"])
+    else:
+        rows.sort(key=lambda r: -r["grams"])
+    for i, r in enumerate(rows, 1):
+        r["rank"] = i
+    if grp == "عطر":
+        cols = [_rc("rank", "رتبه", "num", 0.45)] + _perf_cols() + [_rc("brand", "برند", "text", 1.0, on=False)]
+    else:
+        cols = [_rc("rank", "ردیف", "num", 0.45, on=grp not in ("روز", "ماه")), _rc("group", grp, "text", 1.8),
+                _rc("nperf", "تعداد عطر", "num", 0.7)]
+    cols += [_rc("s" + k, lbl, "num", 0.6, total=True) for k, lbl in SIZE_KEYS]
+    cols += [_rc("bottles", "تعداد کل", "num", 0.7, total=True), _rc("returns", "برگشتی", "num", 0.6, total=True, on=False),
+             _rc("grams", "گرم", "g", 0.8, total=True), _rc("pct", "سهم از کل", "pct", 0.7)]
+    return cols, rows, "%d ردیف فروش/برگشت در بازه" % len(lines)
+
+
+def rep_sales_detail(app, p):
+    ok = _row_filter(app, p)
+    rows = []
+    for x in report_sale_lines(app, p):
+        if not ok(x["code"]):
+            continue
+        m = x["m"]
+        rows.append(dict(date=m["ts"], ch=("برگشت — " if x["sign"] < 0 else "") + x["ch"], code=x["code"],
+                         name=_pname(x["p"]) + ("  (از آماده‌ها)" if m["ready"] else ""), size=vol_text(x["vol"], x["body"]),
+                         qty=x["qty"], grams=x["grams"], note=m["note"] or m["ref"] or "",
+                         supplier=(x["p"]["supplier"] if x["p"] else "") or ""))
+    cols = [_rc("date", "تاریخ", "date", 0.8), _rc("ch", "کانال", "text", 1.0), _rc("code", "کد", "code", 0.55),
+            _rc("name", "عطر", "text", 2.4), _rc("supplier", "ساپلایر", "text", 1.0, need="view_suppliers", on=False),
+            _rc("size", "حجم", "text", 0.7), _rc("qty", "تعداد", "num", 0.5, total=True),
+            _rc("grams", "گرم", "g", 0.6, total=True), _rc("note", "فاکتور / مشتری / توضیح", "text", 1.8)]
+    return cols, rows, ""
+
+
+# ---- consumption
+def rep_consumption(app, p):
+    db = app.db
+    a, b = _iso_range(p)
+    ok = _row_filter(app, p)
+    perf = _perf_map(app)
+    agg = {}
+    for m in db.q("SELECT m.code, m.kind, m.oil, m.edged, m.ready, m.qty, m.volume, m.rsize FROM movements m "
+                  "JOIN batches b ON b.id=m.batch WHERE b.undone=0 AND COALESCE(m.undone,0)=0 AND m.ts BETWEEN ? AND ?",
+                  (a, b)):
+        if not ok(m["code"]):
+            continue
+        d = agg.setdefault(m["code"], dict(sale=0.0, tester=0.0, pack=0.0, waste_oil=0.0, waste_edged=0.0, edge_oil=0.0,
+                                           edge_out=0.0, alcohol=0.0, oil_in=0.0, edged_in=0.0))
+        k, oil, ed = m["kind"], m["oil"] or 0, m["edged"] or 0
+        if k in ("sale_site", "sale_shop", "sale_manual", "return"):
+            d["sale"] += -ed
+        elif k == "tester":
+            d["tester"] += -ed
+        elif k in ("pack",):
+            d["pack"] += -ed
+        elif k == "edge":
+            d["edge_oil"] += -oil
+            d["edge_out"] += ed
+            d["alcohol"] += ed + oil
+        elif k == "purchase":
+            d["oil_in"] += oil
+        elif k == "edged_in":
+            d["edged_in"] += ed
+        elif k in ("adjust", "count", "import", "ready_adj"):
+            d["waste_oil"] += -oil
+            d["waste_edged"] += -ed
+    rows = []
+    for code, d in agg.items():
+        r = perf.get(code)
+        row = _perf_vals(r, code)
+        row.update(d)
+        row["used"] = d["sale"] + d["tester"] + d["pack"]
+        if any(abs(v) > 1e-9 for v in d.values()):
+            rows.append(row)
+    rows.sort(key=lambda r: -r["used"])
+    cols = _perf_cols() + [
+        _rc("sale", "فروش (گرم ادج‌شده)", "g", 0.9, total=True), _rc("tester", "تستر فروشگاه", "g", 0.8, total=True),
+        _rc("pack", "بسته‌بندی آماده", "g", 0.8, total=True), _rc("used", "جمع مصرف", "g", 0.8, total=True),
+        _rc("edge_oil", "اویل ادج‌شده", "g", 0.8, total=True), _rc("alcohol", "الکل ادج", "g", 0.7, total=True, on=False),
+        _rc("edge_out", "ادج‌شده‌ی تولیدی", "g", 0.8, total=True, on=False),
+        _rc("oil_in", "ورود اویل", "g", 0.7, total=True, on=False), _rc("edged_in", "ورود ادج‌شده", "g", 0.7, total=True, on=False),
+        _rc("waste_edged", "کسری/ضایعات ادج‌شده", "g", 0.9, total=True), _rc("waste_oil", "کسری/ضایعات اویل", "g", 0.8, total=True)]
+    return cols, rows, "همه‌ی عددها به گرم است؛ «کسری/ضایعات» مثبت یعنی با اصلاح دستی یا انبارگردانی کم شده، منفی یعنی اضافه شده"
+
+
+def rep_materials(app, p):
+    db = app.db
+    a, b = _iso_range(p)
+    agg = {}
+    for m in db.q("SELECT mm.mat_id, mm.qty, b.kind FROM mat_moves mm JOIN batches b ON b.id=mm.batch "
+                  "WHERE b.undone=0 AND mm.ts BETWEEN ? AND ?", (a, b)):
+        d = agg.setdefault(m["mat_id"], dict(inn=0.0, out=0.0, sale=0.0))
+        q = m["qty"] or 0
+        if q > 0:
+            d["inn"] += q
+        else:
+            d["out"] += -q
+            if (m["kind"] or "").startswith("sale") or m["kind"] in ("pack",):
+                d["sale"] += -q
+    rows = []
+    for mm in material_rows(db):
+        d = agg.get(mm["id"], dict(inn=0.0, out=0.0, sale=0.0))
+        if not mm["active"] and not d["inn"] and not d["out"]:
+            continue
+        rows.append(dict(name=mm["name"], unit=mm["unit"] or "", inn=d["inn"], out=d["out"], sale=d["sale"],
+                         stock=mm["stock"] or 0, low=mm["low"], status="کم" if (mm["low"] and (mm["stock"] or 0) < mm["low"]) else ""))
+    rows.sort(key=lambda r: -r["out"])
+    cols = [_rc("name", "ماده / ملزوم", "text", 2.0), _rc("unit", "واحد", "text", 0.6), _rc("inn", "ورود در بازه", "num", 0.8),
+            _rc("out", "مصرف در بازه", "num", 0.8), _rc("sale", "مصرف فروش و بسته‌بندی", "num", 1.0, on=False),
+            _rc("stock", "موجودی الان", "num", 0.8), _rc("low", "حد کم", "num", 0.6, on=False), _rc("status", "وضعیت", "text", 0.5)]
+    return cols, rows, ""
+
+
+# ---- stock
+def rep_stock_at(app, p):
+    db = app.db
+    at = (parse_jdate(p.get("d1") or "") or now_iso())[:10] + " 23:59:59"
+    ok = _row_filter(app, p)
+    after = {}
+    for m in db.q("SELECT m.code, m.oil, m.edged, m.ready, m.rsize FROM movements m JOIN batches b ON b.id=m.batch "
+                  "WHERE b.undone=0 AND COALESCE(m.undone,0)=0 AND m.ts > ?", (at,)):
+        d = after.setdefault(m["code"], {"oil": 0.0, "edged": 0.0, "r": {}})
+        d["oil"] += m["oil"] or 0
+        d["edged"] += m["edged"] or 0
+        if m["ready"] and m["rsize"]:
+            d["r"][m["rsize"]] = d["r"].get(m["rsize"], 0) + m["ready"]
+    rows = []
+    for r in sorted(app.rows, key=lambda r: code_key(r["code"])):
+        if not ok(r["code"]) or (not r["active"] and not p.get("zero")):
+            continue
+        d = after.get(r["code"], {"oil": 0.0, "edged": 0.0, "r": {}})
+        oil = (r["oil"] or 0) - d["oil"]
+        ed = (r["edged"] or 0) - d["edged"]
+        ready_n, ready_g = 0.0, 0.0
+        for k, vol, body in READY_SIZES:
+            n = (r.get("r_" + k) or 0) - d["r"].get(k, 0)
+            ready_n += n
+            ready_g += db.usage(r, vol, body) * n
+        ratio = r["ratio"]
+        pot = ed + oil * (1 + ratio) + ready_g
+        if abs(pot) < 1e-9 and abs(oil) < 1e-9 and not p.get("zero"):
+            continue
+        row = _perf_vals(r, r["code"])
+        row.update(oil=oil, edged=ed, ready_n=ready_n, ready_g=ready_g, potential=pot)
+        rows.append(row)
+    cols = _perf_cols() + [_rc("oil", "اویل (گرم)", "g", 0.8, total=True), _rc("edged", "ادج‌شده (گرم)", "g", 0.8, total=True),
+                           _rc("ready_n", "شیشه‌ی آماده", "num", 0.7, total=True),
+                           _rc("ready_g", "گرم داخل آماده‌ها", "g", 0.8, total=True, on=False),
+                           _rc("potential", "کل اگر همه ادج شود", "g", 1.0, total=True)]
+    return cols, rows, "موجودی آخر روز %s" % jdate(at)
+
+
+def rep_forecast(app, p):
+    ok = _row_filter(app, p)
+    lim = num(p.get("days"))
+    today = datetime.date.today()
+    rows = []
+    for r in app.rows:
+        if not r["active"] or not ok(r["code"]):
+            continue
+        dl = r["days_left"]
+        if dl is None and not p.get("zero"):
+            continue
+        if lim and (dl is None or dl > lim):
+            continue
+        row = _perf_vals(r, r["code"])
+        end = None
+        if dl is not None:
+            e = today + datetime.timedelta(days=int(dl))
+            end = e.strftime("%Y-%m-%d")
+        row.update(potential=r["potential"], daily=r["daily"], days=dl, end=end, on_order=r["on_order"] * (1 + r["ratio"]),
+                   lead=r["lead"], suggest=r["suggest"])
+        rows.append(row)
+    rows.sort(key=lambda x: (x["days"] is None, x["days"] or 0))
+    cols = _perf_cols() + [_rc("potential", "موجودی کل (گرم)", "g", 0.9), _rc("daily", "مصرف روزانه", "g", 0.8),
+                           _rc("days", "روز باقی‌مانده", "days", 0.8), _rc("end", "تمام می‌شود حدود", "date", 0.9),
+                           _rc("on_order", "در راه (گرم)", "g", 0.7), _rc("lead", "زمان رسیدن سفارش (روز)", "days", 0.9, on=False),
+                           _rc("suggest", "پیشنهاد خرید اویل", "g", 0.9, on=False)]
+    return cols, rows, "مصرف روزانه از فروش و تستر %d روز اخیر حساب شده" % int(app.rows[0]["span"]) if app.rows else ""
+
+
+def rep_purchase(app, p):
+    ok = _row_filter(app, p)
+    cover = num(p.get("cover"))
+    step = app.db.settings.get("round_to") or 1
+    rows = []
+    for r in app.rows:
+        if not r["active"] or not ok(r["code"]):
+            continue
+        sug = r["suggest"]
+        if cover:
+            target = r["daily"] * (r["lead"] + cover) * r["mult"]
+            need = target - r["potential"] - r["on_order"] * (1 + r["ratio"])
+            sug = 0 if need <= 0 else math.ceil(need / (1 + r["ratio"]) / step) * step
+        if not sug:
+            continue
+        last = r["prices"][-1]["price"] if r["prices"] else None
+        row = _perf_vals(r, r["code"])
+        row.update(potential=r["potential"], daily=r["daily"], days=r["days_left"], on_order=r["on_order"],
+                   suggest=sug, price=last, cost=(last * sug) if last else None)
+        rows.append(row)
+    rows.sort(key=lambda x: ((x["supplier"] or "ی"), code_key(x["code"])))
+    cols = [_rc("supplier", "ساپلایر", "text", 1.0, need="view_suppliers")] + _perf_cols(False) + [
+        _rc("potential", "موجودی کل", "g", 0.8), _rc("daily", "مصرف روزانه", "g", 0.7), _rc("days", "روز باقی‌مانده", "days", 0.7),
+        _rc("on_order", "اویل در راه", "g", 0.7, on=False), _rc("suggest", "خرید اویل (گرم)", "g", 0.8, total=True),
+        _rc("price", "آخرین قیمت", "money", 0.8, need="prices"), _rc("cost", "مبلغ تقریبی", "money", 0.9, need="prices", total=True)]
+    note = ("پوشش %s روز بعد از رسیدن سفارش" % fmt_g(cover)) if cover else "طبق تنظیمات سفارش برنامه"
+    return cols, rows, note
+
+
+def rep_receipts(app, p):
+    db = app.db
+    a, b = _iso_range(p)
+    ok = _row_filter(app, p)
+    perf = _perf_map(app)
+    sups = {s["id"]: s["name"] for s in db.q("SELECT id, name FROM suppliers")}
+    pr = {}
+    for x in db.q("SELECT * FROM prices WHERE note LIKE 'batch:%'"):
+        pr[(x["note"][6:], x["code"])] = x
+    rows = []
+    for m in db.q("SELECT m.* FROM movements m JOIN batches b ON b.id=m.batch WHERE b.undone=0 AND COALESCE(m.undone,0)=0 "
+                  "AND m.kind IN ('purchase','edged_in') AND m.ts BETWEEN ? AND ? ORDER BY m.ts", (a, b)):
+        if not ok(m["code"]):
+            continue
+        q = (m["oil"] or 0) if m["kind"] == "purchase" else (m["edged"] or 0)
+        x = pr.get((m["batch"], m["code"]))
+        price = x["price"] if x else None
+        r = perf.get(m["code"])
+        rows.append(dict(date=m["ts"], code=m["code"], name=_pname(r), type="اویل" if m["kind"] == "purchase" else "ادج‌شده",
+                         qty=q, unit="گرم", supplier=(sups.get(x["supplier_id"]) if x else None) or (r["supplier"] if r else "") or "",
+                         price=price, cost=(price * q) if price else None))
+    if (p.get("search") or "").strip() == "" and (p.get("tag") or "همه") == "همه":
+        mats = {mm["id"]: mm for mm in material_rows(db)}
+        for m in db.q("SELECT mm.* FROM mat_moves mm JOIN batches b ON b.id=mm.batch WHERE b.undone=0 AND b.kind='receive' "
+                      "AND mm.qty > 0 AND mm.ts BETWEEN ? AND ? ORDER BY mm.ts", (a, b)):
+            mt = mats.get(m["mat_id"])
+            x = pr.get((m["batch"], "M:" + m["mat_id"]))
+            sname = (sups.get(x["supplier_id"]) if x else None) or ""
+            if (p.get("supplier") or "همه") != "همه" and sname != p.get("supplier"):
+                continue
+            price = x["price"] if x else None
+            rows.append(dict(date=m["ts"], code="", name=mt["name"] if mt else m["mat_id"], type="ماده / ملزوم", qty=m["qty"],
+                             unit=(mt["unit"] if mt else "") or "", supplier=sname, price=price, cost=(price * m["qty"]) if price else None))
+    rows.sort(key=lambda r: r["date"])
+    cols = [_rc("date", "تاریخ", "date", 0.8), _rc("code", "کد", "code", 0.55), _rc("name", "کالا", "text", 2.2),
+            _rc("type", "نوع", "text", 0.8), _rc("qty", "مقدار", "g", 0.7), _rc("unit", "واحد", "text", 0.5),
+            _rc("supplier", "ساپلایر", "text", 1.0, need="view_suppliers"), _rc("price", "قیمت واحد", "money", 0.8, need="prices"),
+            _rc("cost", "مبلغ", "money", 0.9, need="prices", total=True)]
+    return cols, rows, ""
+
+
+def rep_prices(app, p):
+    db = app.db
+    a, b = _iso_range(p)
+    ok = _row_filter(app, p)
+    sups = {s["id"]: s["name"] for s in db.q("SELECT id, name FROM suppliers")}
+    rows = []
+    for r in app.rows:
+        if not ok(r["code"]) or not r["prices"]:
+            continue
+        inside = [x for x in r["prices"] if a <= (x["date"] or "") <= b]
+        if not inside:
+            continue
+        before = [x for x in r["prices"] if (x["date"] or "") < a]
+        old = before[-1]["price"] if before else inside[0]["price"]
+        new = inside[-1]["price"]
+        row = _perf_vals(r, r["code"])
+        row.update(old=old, new=new, change=(100.0 * (new - old) / old) if old else None, n=len(inside),
+                   date=inside[-1]["date"], psup=sups.get(inside[-1]["supplier_id"]) or row["supplier"])
+        rows.append(row)
+    rows.sort(key=lambda x: -(x["change"] or 0))
+    cols = _perf_cols(False) + [_rc("psup", "ساپلایر", "text", 1.0, need="view_suppliers"),
+                                _rc("old", "قیمت قبلی", "money", 0.8), _rc("new", "قیمت تازه", "money", 0.8),
+                                _rc("change", "تغییر", "pct", 0.6), _rc("n", "دفعات ثبت", "num", 0.6, on=False),
+                                _rc("date", "آخرین ثبت", "date", 0.8)]
+    return cols, rows, "قیمت قبلی = آخرین قیمت پیش از شروع بازه"
+
+
+def rep_stale(app, p):
+    db = app.db
+    days = num(p.get("days")) or 60
+    since = (datetime.datetime.now() - datetime.timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    ok = _row_filter(app, p)
+    last = {r["code"]: r["t"] for r in db.q(
+        "SELECT m.code, MAX(m.ts) t FROM movements m JOIN batches b ON b.id=m.batch WHERE b.undone=0 AND COALESCE(m.undone,0)=0 "
+        "AND m.kind IN ('sale_site','sale_shop','sale_manual') GROUP BY m.code")}
+    rows = []
+    now = datetime.datetime.now()
+    for r in app.rows:
+        if not r["active"] or not ok(r["code"]) or r["potential"] <= 0:
+            continue
+        t = last.get(r["code"])
+        if t and t >= since:
+            continue
+        ago = None
+        if t:
+            try:
+                ago = (now - datetime.datetime.strptime(t[:19], "%Y-%m-%d %H:%M:%S")).days
+            except ValueError:
+                ago = None
+        row = _perf_vals(r, r["code"])
+        row.update(potential=r["potential"], oil=r["oil"] or 0, edged=r["edged"] or 0, last=t, ago=ago, value=r["value"])
+        rows.append(row)
+    rows.sort(key=lambda x: -(x["value"] or 0))
+    cols = _perf_cols() + [_rc("oil", "اویل", "g", 0.7, on=False), _rc("edged", "ادج‌شده", "g", 0.7, on=False),
+                           _rc("potential", "موجودی کل", "g", 0.8, total=True), _rc("last", "آخرین فروش", "date", 0.8),
+                           _rc("ago", "روز از آخرین فروش", "days", 0.8), _rc("value", "ارزش موجودی", "money", 0.9, need="prices", total=True)]
+    return cols, rows, "عطرهای فعال با موجودی که %s روز اخیر فروش نداشته‌اند" % fmt_g(days)
+
+
+def rep_value(app, p):
+    db = app.db
+    ok = _row_filter(app, p)
+    rows = []
+    for r in app.rows:
+        if not ok(r["code"]) or (not r["active"] and not p.get("zero")):
+            continue
+        ratio = r["ratio"]
+        ready_g = db.ready_grams(r)
+        oil_eq = (r["oil"] or 0) + (max(0.0, r["edged"] or 0) + ready_g) / (1 + ratio)
+        last = r["prices"][-1]["price"] if r["prices"] else None
+        if oil_eq <= 1e-9 and not p.get("zero"):
+            continue
+        row = _perf_vals(r, r["code"])
+        row.update(oil=r["oil"] or 0, edged=r["edged"] or 0, ready_g=ready_g, oil_eq=oil_eq, price=last,
+                   value=(oil_eq * last) if last else None, noprice="بدون قیمت" if not last and oil_eq > 0 else "")
+        rows.append(row)
+    rows.sort(key=lambda x: -(x["value"] or 0))
+    cols = _perf_cols() + [_rc("oil", "اویل", "g", 0.7, total=True), _rc("edged", "ادج‌شده", "g", 0.7, total=True),
+                           _rc("ready_g", "داخل آماده‌ها", "g", 0.7, total=True, on=False),
+                           _rc("oil_eq", "معادل اویل", "g", 0.8, total=True), _rc("price", "آخرین قیمت", "money", 0.8),
+                           _rc("value", "ارزش", "money", 1.0, total=True), _rc("noprice", "", "text", 0.6)]
+    return cols, rows, "ارزش = معادل اویل × آخرین قیمت خرید (سهم الکل حساب نشده)"
+
+
+def rep_cogs(app, p):
+    db = app.db
+    ok = _row_filter(app, p)
+    agg = {}
+    alc = alcohol_material(db)
+    alc_prices = [x for x in db.q("SELECT * FROM prices WHERE code=? ORDER BY date, id", ("M:" + alc["id"],))] if alc else []
+    for x in report_sale_lines(app, p):
+        if not ok(x["code"]) or not x["p"]:
+            continue
+        d = agg.setdefault(x["code"], dict(qty=0.0, grams=0.0, oil_cost=0.0, alc_cost=0.0, missing=0))
+        d["qty"] += x["qty"]
+        d["grams"] += x["grams"]
+        ratio = db.par(x["p"], "alcohol_ratio")
+        oil_g = x["grams"] / (1 + ratio)
+        op = price_at(x["p"]["prices"], x["ts"])
+        if op is None:
+            d["missing"] += 1
+        else:
+            d["oil_cost"] += oil_g * op
+        ap = price_at(alc_prices, x["ts"]) if alc_prices else None
+        if ap:
+            d["alc_cost"] += (x["grams"] - oil_g) * ap
+    perf = _perf_map(app)
+    rows = []
+    for code, d in agg.items():
+        row = _perf_vals(perf.get(code), code)
+        row.update(d)
+        row["cost"] = d["oil_cost"] + d["alc_cost"]
+        row["note"] = ("%d ردیف بدون قیمت" % d["missing"]) if d["missing"] else ""
+        rows.append(row)
+    rows.sort(key=lambda r: -r["cost"])
+    cols = _perf_cols() + [_rc("qty", "تعداد شیشه", "num", 0.7, total=True), _rc("grams", "گرم", "g", 0.7, total=True),
+                           _rc("oil_cost", "بهای اویل", "money", 0.9, total=True), _rc("alc_cost", "بهای الکل", "money", 0.8, total=True),
+                           _rc("cost", "بهای تمام‌شده", "money", 1.0, total=True), _rc("note", "توضیح", "text", 0.9)]
+    return cols, rows, "قیمت هر فروش = قیمت خرید اویل در همان تاریخ (شیشه و جعبه حساب نشده)"
+
+
+def rep_testers(app, p):
+    a, b = _iso_range(p)
+    ok = _row_filter(app, p)
+    agg = {}
+    for t in tester_rows(app):
+        if not (a <= (t["m"]["ts"] or "") <= b) or not ok(t["code"]):
+            continue
+        d = agg.setdefault(t["code"], dict(n=0, ml=0.0, grams=0.0, cost=0.0, last=None))
+        d["n"] += 1
+        d["ml"] += t["ml"] or 0
+        d["grams"] += t["grams"]
+        d["cost"] += t["cost"] or 0
+        d["last"] = max(d["last"] or "", t["m"]["ts"])
+    perf = _perf_map(app)
+    rows = []
+    for code, d in agg.items():
+        row = _perf_vals(perf.get(code), code)
+        row.update(d)
+        rows.append(row)
+    rows.sort(key=lambda r: -r["grams"])
+    cols = _perf_cols() + [_rc("n", "دفعات پر کردن", "num", 0.7, total=True), _rc("ml", "میل", "g", 0.6, total=True),
+                           _rc("grams", "گرم", "g", 0.6, total=True), _rc("cost", "هزینه", "money", 0.9, need="prices", total=True),
+                           _rc("last", "آخرین پر کردن", "date", 0.8)]
+    return cols, rows, ""
+
+
+def rep_ready(app, p):
+    db = app.db
+    a, b = _iso_range(p)
+    ok = _row_filter(app, p)
+    packed, sold = {}, {}
+    for m in db.q("SELECT m.code, m.kind, m.ready, m.qty FROM movements m JOIN batches b ON b.id=m.batch WHERE b.undone=0 "
+                  "AND COALESCE(m.undone,0)=0 AND COALESCE(m.ready,0)<>0 AND m.ts BETWEEN ? AND ?", (a, b)):
+        if m["kind"] == "pack" and m["ready"] > 0:
+            packed[m["code"]] = packed.get(m["code"], 0) + m["ready"]
+        elif m["kind"] in ("sale_site", "sale_shop", "sale_manual"):
+            sold[m["code"]] = sold.get(m["code"], 0) + abs(m["ready"])
+    rows = []
+    for r in sorted(app.rows, key=lambda r: code_key(r["code"])):
+        if not ok(r["code"]):
+            continue
+        cnt = {k: r.get("r_" + k) or 0 for k, _, _ in READY_SIZES}
+        total = sum(cnt.values())
+        if not total and not packed.get(r["code"]) and not sold.get(r["code"]):
+            continue
+        row = _perf_vals(r, r["code"])
+        row.update({"r" + k: v for k, v in cnt.items()})
+        row.update(total=total, grams=db.ready_grams(r), packed=packed.get(r["code"], 0), sold=sold.get(r["code"], 0))
+        rows.append(row)
+    cols = _perf_cols() + [_rc("r" + k, lbl, "num", 0.55, total=True) for k, lbl in SIZE_KEYS] + [
+        _rc("total", "جمع شیشه", "num", 0.6, total=True), _rc("grams", "گرم داخل آماده‌ها", "g", 0.8, total=True, on=False),
+        _rc("packed", "بسته‌بندی در بازه", "num", 0.8, total=True), _rc("sold", "فروش از آماده در بازه", "num", 0.9, total=True)]
+    return cols, rows, "تعداد شیشه‌ها مال الان است؛ دو ستون آخر مال بازه‌ی انتخابی"
+
+
+def rep_edges(app, p):
+    db = app.db
+    a, b = _iso_range(p)
+    ok = _row_filter(app, p)
+    perf = _perf_map(app)
+    rows = []
+    for m in db.q("SELECT m.* FROM movements m JOIN batches b ON b.id=m.batch WHERE b.undone=0 AND COALESCE(m.undone,0)=0 "
+                  "AND m.kind='edge' AND m.ts BETWEEN ? AND ? ORDER BY m.ts", (a, b)):
+        if not ok(m["code"]):
+            continue
+        rows.append(dict(date=m["ts"], code=m["code"], name=_pname(perf.get(m["code"])), oil=-(m["oil"] or 0),
+                         edged=m["edged"] or 0, alcohol=(m["edged"] or 0) + (m["oil"] or 0), note=m["note"] or ""))
+    cols = [_rc("date", "تاریخ", "date", 0.8), _rc("code", "کد", "code", 0.55), _rc("name", "عطر", "text", 2.4),
+            _rc("oil", "اویل مصرفی", "g", 0.8, total=True), _rc("alcohol", "الکل", "g", 0.7, total=True),
+            _rc("edged", "ادج‌شده‌ی تولیدی", "g", 0.9, total=True), _rc("note", "توضیح", "text", 1.6, on=False)]
+    return cols, rows, ""
+
+
+def rep_adjust(app, p):
+    db = app.db
+    a, b = _iso_range(p)
+    ok = _row_filter(app, p)
+    perf = _perf_map(app)
+    rows = []
+    for m in db.q("SELECT m.*, b.kind bkind, b.computer comp FROM movements m JOIN batches b ON b.id=m.batch WHERE b.undone=0 "
+                  "AND COALESCE(m.undone,0)=0 AND m.kind IN ('adjust','count','import','ready_adj') AND m.ts BETWEEN ? AND ? "
+                  "ORDER BY m.ts", (a, b)):
+        if not ok(m["code"]):
+            continue
+        rows.append(dict(date=m["ts"], kind=KIND_NAMES.get(m["bkind"], m["bkind"] or ""), comp=m["comp"] or "",
+                         code=m["code"], name=_pname(perf.get(m["code"])), oil=m["oil"] or 0, edged=m["edged"] or 0,
+                         ready=m["ready"] or 0, note=m["note"] or ""))
+    cols = [_rc("date", "تاریخ", "date", 0.8), _rc("kind", "نوع", "text", 0.9), _rc("comp", "کامپیوتر", "text", 0.8, on=False),
+            _rc("code", "کد", "code", 0.55), _rc("name", "عطر", "text", 2.0), _rc("oil", "تغییر اویل", "g", 0.7, total=True),
+            _rc("edged", "تغییر ادج‌شده", "g", 0.8, total=True), _rc("ready", "تغییر آماده", "num", 0.7, on=False),
+            _rc("note", "توضیح", "text", 1.8)]
+    return cols, rows, "مثبت = اضافه شده، منفی = کم شده"
+
+
+def rep_activity(app, p):
+    a, b = _iso_range(p)
+    u = p.get("user") or "همه"
+    t = L.norm_search(p.get("search") or "") if (p.get("search") or "").strip() else ""
+    rows = []
+    for e in reversed(app.db.log):
+        if not (a <= (e["ts"] or "") <= b):
+            continue
+        if u != "همه" and e["user"] != u:
+            continue
+        if t and t not in L.norm_search("%s %s %s" % (e["desc"], e["user"], e["who"])):
+            continue
+        rows.append(dict(date=e["ts"], user=e["user"] or "", who=e["who"] or e["pc"] or "", desc=e["desc"] or ""))
+    cols = [_rc("date", "زمان", "datetime", 0.9), _rc("user", "کاربر", "text", 0.9), _rc("who", "کامپیوتر", "text", 0.9),
+            _rc("desc", "کار انجام‌شده", "text", 4.0)]
+    return cols, rows, ""
+
+
+def rep_files(app, p):
+    a, b = _iso_range(p)
+    rows = []
+    for f in app.db.q("SELECT * FROM files WHERE ts BETWEEN ? AND ? ORDER BY ts", (a, b)):
+        rows.append(dict(date=f["ts"], user=f["user"] or "", kind=KIND_NAMES.get(f["kind"], f["kind"] or ""), name=f["name"] or "",
+                         rows=f["rows"], note=f["note"] or ""))
+    cols = [_rc("date", "زمان", "datetime", 0.9), _rc("user", "کاربر", "text", 0.8), _rc("kind", "نوع", "text", 0.9),
+            _rc("name", "فایل", "text", 2.4), _rc("rows", "ردیف", "num", 0.5, total=True), _rc("note", "توضیح", "text", 1.4)]
+    return cols, rows, ""
+
+
+def rep_skipped(app, p):
+    a, b = _iso_range(p)
+    rows = []
+    for s in app.db.q("SELECT s.*, b.ts bts FROM skipped_rows s JOIN batches b ON b.id=s.batch WHERE b.undone=0 "
+                      "AND b.ts BETWEEN ? AND ? ORDER BY b.ts, s.line", (a, b)):
+        rows.append(dict(date=s["bts"], file=s["file"] or "", line=s["line"], code=s["code"] or "", name=s["name"] or "",
+                         vol=s["volume"] or "", qty=s["qty"], reason=s["reason"] or ""))
+    cols = [_rc("date", "تاریخ ثبت", "date", 0.8), _rc("file", "فایل", "text", 1.4), _rc("line", "ردیف فایل", "num", 0.5),
+            _rc("code", "کد در فایل", "text", 0.8), _rc("name", "کالا", "text", 2.0), _rc("vol", "حجم", "text", 0.6),
+            _rc("qty", "تعداد", "num", 0.5), _rc("reason", "چرا کم نشد", "text", 1.6)]
+    return cols, rows, "ردیف‌هایی از فایل‌های فروش که از موجودی کم نشدند"
+
+
+# key, group, title, description, permissions (all needed), parameters, function
+REPORTS = (
+    ("sales", "فروش", "فروش (گروه‌بندی دلخواه)", "جمع فروش به تفکیک عطر، حجم، روز، ماه، کانال، برند، ساپلایر یا تگ؛ "
+     "با «فقط N تای اول» پرفروش‌ها و با مرتب‌سازی معکوس کم‌فروش‌ها را ببینید.",
+     ("reports",), ("dates", "channel", "group", "filters", "zero", "top"), rep_sales),
+    ("sales_detail", "فروش", "ریز فروش‌ها و برگشتی‌ها", "تک‌تک ردیف‌های فروش و برگشت (برای تطبیق با فاکتورها).",
+     ("reports",), ("dates", "channel", "kind", "filters"), rep_sales_detail),
+    ("consumption", "مصرف", "مصرف عطر (گرم)", "گرم ادج‌شده‌ای که در بازه برای فروش، تستر و بسته‌بندی مصرف شده، "
+     "اویلی که ادج شده و کسری‌های اصلاح موجودی.", ("reports",), ("dates", "filters"), rep_consumption),
+    ("materials", "مصرف", "مواد اولیه و ملزومات", "ورود و مصرف شیشه، جعبه، والو، الکل و… در بازه و موجودی الان.",
+     ("reports",), ("dates",), rep_materials),
+    ("stock_at", "موجودی", "موجودی در یک تاریخ", "موجودی هر عطر در آخر روز «تا تاریخ» (مثلاً آخر ماه قبل).",
+     ("view_stock",), ("date_at", "filters", "zero"), rep_stock_at),
+    ("forecast", "موجودی", "پیش‌بینی تمام شدن", "با سرعت فروش، هر عطر حدوداً کی تمام می‌شود. «فقط تا N روز» را بگذارید.",
+     ("view_stock",), ("days", "filters", "zero"), rep_forecast),
+    ("ready", "موجودی", "شیشه‌های آماده", "تعداد شیشه‌های آماده‌ی هر حجم، بسته‌بندی و فروش از آماده‌ها در بازه.",
+     ("view_stock",), ("dates", "filters"), rep_ready),
+    ("stale", "موجودی", "عطرهای راکد", "عطرهای دارای موجودی که N روز اخیر فروش نداشته‌اند.",
+     ("view_stock",), ("days", "filters"), rep_stale),
+    ("purchase", "خرید", "سفارش خرید پیشنهادی", "به تفکیک ساپلایر: چقدر اویل بخرید و مبلغ تقریبی. «پوشش N روز» را "
+     "بگذارید یا خالی بماند تا طبق تنظیمات حساب شود.", ("orders",), ("cover", "filters"), rep_purchase),
+    ("receipts", "خرید", "ورود کالا و خریدها", "همه‌ی ورودهای اویل، عطر ادج‌شده و مواد اولیه با قیمت و ساپلایر.",
+     ("receive",), ("dates", "filters"), rep_receipts),
+    ("prices", "خرید", "تغییرات قیمت خرید", "قیمت قبلی و تازه‌ی هر عطری که در بازه قیمتش ثبت شده.",
+     ("prices",), ("dates", "filters"), rep_prices),
+    ("value", "مالی", "ارزش انبار", "ارزش موجودی هر عطر با آخرین قیمت خرید.", ("prices", "view_totals"),
+     ("filters", "zero"), rep_value),
+    ("cogs", "مالی", "بهای تمام‌شده‌ی فروش", "هزینه‌ی اویل (و الکل) عطرهایی که در بازه فروخته شده.",
+     ("prices", "view_totals"), ("dates", "channel", "filters"), rep_cogs),
+    ("testers", "مصرف", "تستر فروشگاه", "دفعات و مقدار پر کردن تستر ویترین هر عطر و هزینه‌اش.",
+     ("testers",), ("dates", "filters"), rep_testers),
+    ("edges", "عملیات", "ادج‌ها", "هر ادج: اویل مصرفی، الکل و عطر ادج‌شده‌ی تولیدی.", ("reports",), ("dates", "filters"), rep_edges),
+    ("adjust", "عملیات", "اصلاحات دستی و انبارگردانی", "هر تغییر دستی موجودی، انبارگردانی و ورود اکسل موجودی.",
+     ("reports",), ("dates", "filters"), rep_adjust),
+    ("activity", "عملیات", "فعالیت کاربران", "چه کسی، کی، از کدام کامپیوتر چه کاری کرده.", ("activity",),
+     ("dates", "user", "search"), rep_activity),
+    ("files", "عملیات", "فایل‌های واردشده", "فایل‌هایی که به برنامه داده شده.", ("files",), ("dates",), rep_files),
+    ("skipped", "عملیات", "ردیف‌های کم‌نشده‌ی فایل‌های فروش", "ردیف‌هایی از فایل‌های فروش که شناخته نشدند یا کنار گذاشته شدند.",
+     ("sales",), ("dates",), rep_skipped),
+)
+REPORT_BY_KEY = {r[0]: r for r in REPORTS}
+
+
+def report_allowed(app, rep):
+    return all(app.can(x) for x in rep[4])
+
+
+def report_cols_for(app, cols):
+    return [c for c in cols if not c["need"] or app.can(c["need"])]
+
+
+def report_cell(c, v):
+    """display text of one cell"""
+    if v is None or v == "":
+        return ""
+    k = c["kind"]
+    if k in ("num", "g") and c.get("total") and isinstance(v, (int, float)) and abs(v) < 1e-9:
+        return ""
+    if k in ("g", "num", "days"):
+        try:
+            return fmt_g(v)
+        except (TypeError, ValueError):
+            return str(v)
+    if k == "money":
+        return fmt_money(v)
+    if k == "pct":
+        return "%s%%" % ("{:,.1f}".format(float(v)))
+    if k == "date":
+        return jdate(str(v))
+    if k == "datetime":
+        return jdate(str(v), True)
+    return str(v)
+
+
+def report_sort_val(c, v):
+    if c["kind"] in ("g", "num", "days", "money", "pct"):
+        try:
+            return (0, float(v))
+        except (TypeError, ValueError):
+            return (1, 0.0)
+    if c["kind"] == "code":
+        return (0,) + tuple(code_key(str(v or "")))
+    return (0, str(v or ""))
+
+
+def run_report(app, key, params):
+    """(columns, rows, note) — permissions applied"""
+    rep = REPORT_BY_KEY[key]
+    cols, rows, note = rep[6](app, params)
+    cols = report_cols_for(app, cols)
+    return cols, rows, note
+
+
+def report_totals(app, cols, rows):
+    if not app.can("view_totals") or not rows:
+        return None
+    out = {}
+    for c in cols:
+        if c["total"]:
+            out[c["key"]] = sum(float(r.get(c["key"]) or 0) for r in rows)
+    return out or None
+
+
+def report_desc(params, rep):
+    """human description of the chosen filters"""
+    parts = []
+    ps = rep[5]
+    if "dates" in ps:
+        parts.append("از %s تا %s" % (params.get("d0") or "…", params.get("d1") or "…"))
+    if "date_at" in ps:
+        parts.append("در تاریخ %s" % (params.get("d1") or today_j()))
+    for k, lbl in (("channel", "کانال"), ("group", "گروه‌بندی"), ("kind", "نوع"), ("supplier", "ساپلایر"), ("tag", "تگ"),
+                   ("user", "کاربر")):
+        v = params.get(k)
+        if v and v != "همه" and (k != "group" or "group" in ps):
+            parts.append("%s: %s" % (lbl, v))
+    if (params.get("search") or "").strip():
+        parts.append("جستجو: " + params["search"].strip())
+    if params.get("days") and ("days" in ps):
+        parts.append("%s روز" % params["days"])
+    if params.get("cover") and "cover" in ps:
+        parts.append("پوشش %s روز" % params["cover"])
+    if params.get("top"):
+        parts.append("فقط %s ردیف اول" % params["top"])
+    return "  ·  ".join(parts)
+
+
+def write_report_excel(path, title, desc_lines, cols, rows, totals):
+    import openpyxl
+    from openpyxl.styles import Font as XFont, PatternFill, Alignment
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = title[:28].replace("/", "-")
+    ws.sheet_view.rightToLeft = True
+    ws.append([title])
+    ws["A1"].font = XFont(bold=True, size=14, color="4A3426")
+    for d in desc_lines:
+        if d:
+            ws.append([d])
+            ws.cell(ws.max_row, 1).font = XFont(size=9, color="8C8178")
+    ws.append([])
+    head = ws.max_row + 1
+    ws.append([c["label"] for c in cols])
+    fmt = {"g": "#,##0.#", "num": "#,##0.#", "days": "#,##0", "money": "#,##0", "pct": "0.0\"%\""}
+    for r in rows:
+        vals = []
+        for c in cols:
+            v = r.get(c["key"])
+            if c["kind"] in ("date", "datetime"):
+                v = report_cell(c, v)
+            elif c["kind"] == "code" and str(v or "").isdigit():
+                v = int(v)
+            elif c["kind"] in fmt and v not in (None, ""):
+                try:
+                    v = float(v)
+                except (TypeError, ValueError):
+                    pass
+            vals.append(v)
+        ws.append(vals)
+    last = ws.max_row
+    if totals:
+        ws.append([("جمع" if i == 0 else totals.get(c["key"])) for i, c in enumerate(cols)])
+        for j in range(1, len(cols) + 1):
+            cell = ws.cell(ws.max_row, j)
+            cell.font = XFont(bold=True)
+            cell.fill = PatternFill("solid", fgColor="F3E6D6")
+    for j, c in enumerate(cols, 1):
+        if c["kind"] in fmt:
+            for i in range(head + 1, ws.max_row + 1):
+                ws.cell(i, j).number_format = fmt[c["kind"]]
+                ws.cell(i, j).alignment = Alignment(horizontal="center")
+    _xl_style(ws, head, len(cols), [max(8, int(c["w"] * 12)) for c in cols])
+    ws.freeze_panes = ws.cell(head + 1, 1)
+    if rows:
+        ws.auto_filter.ref = "A%d:%s%d" % (head, openpyxl.utils.get_column_letter(len(cols)), last)
+    ws.print_options.gridLines = True
+    ws.page_setup.orientation = "landscape" if len(cols) > 7 else "portrait"
+    ws.page_setup.fitToWidth = 1
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToHeight = 0
+    wb.save(path)
+
+
+def write_report_pdf(path, title, desc_lines, cols, rows, totals, user_name=""):
+    import haal_pdf
+    pcols = [dict(label=c["label"], kind="num" if c["kind"] not in ("text",) else "text", weight=c["w"]) for c in cols]
+    prow = [[report_cell(c, r.get(c["key"])) for c in cols] for r in rows]
+    ptot = None
+    if totals:
+        ptot = [("جمع" if i == 0 else report_cell(c, totals.get(c["key"])) if c["key"] in totals else "")
+                for i, c in enumerate(cols)]
+    foot = "کنترل موجودی عطر حال — %s%s" % (jdate(now_iso(), True), ("  ·  " + user_name) if user_name else "")
+    return haal_pdf.table_pdf(path, haal_pdf.font_paths(L.resource_dir()), title, desc_lines, pcols, prow, ptot, foot)
+
+
+def jalali_preset(name):
+    """(from, to) Jalali strings for a preset"""
+    t = datetime.date.today()
+    jy, jm, jd = g2j(t.year, t.month, t.day)
+    fmt = lambda d: "%04d/%02d/%02d" % g2j(d.year, d.month, d.day)
+    if name == "امروز":
+        return fmt(t), fmt(t)
+    if name == "دیروز":
+        y = t - datetime.timedelta(days=1)
+        return fmt(y), fmt(y)
+    if name in ("۷ روز", "۳۰ روز", "۹۰ روز"):
+        n = {"۷ روز": 6, "۳۰ روز": 29, "۹۰ روز": 89}[name]
+        return fmt(t - datetime.timedelta(days=n)), fmt(t)
+    if name == "این ماه":
+        return "%04d/%02d/01" % (jy, jm), fmt(t)
+    if name == "ماه قبل":
+        py, pm = (jy, jm - 1) if jm > 1 else (jy - 1, 12)
+        start = datetime.date(*j2g(py, pm, 1))
+        end = datetime.date(*j2g(jy, jm, 1)) - datetime.timedelta(days=1)
+        return fmt(start), fmt(end)
+    if name == "امسال":
+        return "%04d/01/01" % jy, fmt(t)
+    return fmt(t), fmt(t)
+
+
+DATE_PRESETS = ("امروز", "دیروز", "۷ روز", "۳۰ روز", "این ماه", "ماه قبل", "امسال")
+
+
+class ReportColumnsDialog(Dialog):
+    """choose which columns a report shows and in which order"""
+
+    def __init__(self, page, cols, chosen):
+        super().__init__(page.app, "ستون‌های گزارش")
+        self.page, self.cols = page, cols
+        by = {c["key"]: c for c in cols}
+        order = [k for k in chosen if k in by] + [c["key"] for c in cols if c["key"] not in chosen]
+        self.vars = {}
+        ttk.Label(self.body, text="تیک = نمایش. با «بالا / پایین» ترتیب ستون‌ها را عوض کنید (اولی سمت راست).",
+                  justify="right").grid(row=self.r, column=0, columnspan=2, sticky="e", pady=(0, 6))
+        self.r += 1
+        fr = ttk.Frame(self.body)
+        fr.grid(row=self.r, column=0, columnspan=2, sticky="nsew")
+        self.r += 1
+        self.lb = tk.Listbox(fr, height=min(18, len(order)), justify="right", activestyle="none", exportselection=False,
+                             font=page.app.F["base"], selectbackground=P["copper"])
+        self.lb.pack(side="right", fill="both", expand=True)
+        self.order = order
+        self.on = {k: (k in chosen) for k in order}
+        bb = ttk.Frame(fr)
+        bb.pack(side="left", padx=(0, 8))
+        ttk.Button(bb, text="نمایش / پنهان", command=self.toggle).pack(fill="x")
+        ttk.Button(bb, text="▲ بالا", command=lambda: self.move(-1)).pack(fill="x", pady=4)
+        ttk.Button(bb, text="▼ پایین", command=lambda: self.move(1)).pack(fill="x")
+        ttk.Button(bb, text="همه", command=lambda: self.all(True)).pack(fill="x", pady=(12, 4))
+        ttk.Button(bb, text="پیش‌فرض", command=self.default).pack(fill="x")
+        self.lb.bind("<Double-Button-1>", lambda e: self.toggle())
+        self.lb.bind("<space>", lambda e: self.toggle())
+        self.by = by
+        self.draw()
+        self.buttons("اعمال", self.ok)
+        self.place()
+
+    def draw(self, sel=None):
+        self.lb.delete(0, "end")
+        for k in self.order:
+            self.lb.insert("end", ("☑  " if self.on[k] else "☐  ") + (self.by[k]["label"] or "(بدون عنوان)"))
+        if sel is not None:
+            self.lb.selection_set(sel)
+            self.lb.see(sel)
+
+    def cur(self):
+        s = self.lb.curselection()
+        return s[0] if s else None
+
+    def toggle(self):
+        i = self.cur()
+        if i is None:
+            return
+        k = self.order[i]
+        self.on[k] = not self.on[k]
+        self.draw(i)
+
+    def move(self, d):
+        i = self.cur()
+        if i is None or not (0 <= i + d < len(self.order)):
+            return
+        self.order[i], self.order[i + d] = self.order[i + d], self.order[i]
+        self.draw(i + d)
+
+    def all(self, v):
+        for k in self.on:
+            self.on[k] = v
+        self.draw()
+
+    def default(self):
+        self.order = [c["key"] for c in self.cols]
+        self.on = {c["key"]: c["on"] for c in self.cols}
+        self.draw()
+
+    def ok(self):
+        keys = [k for k in self.order if self.on[k]]
+        if not keys:
+            return self.err("دست‌کم یک ستون را انتخاب کنید.")
+        self.destroy()
+        self.page.set_columns(keys)
+
+
+class ReportsPage(Page):
+    """every report in one place: choose, filter, pick columns, sort, then Excel or PDF"""
+    KEY = "report"
+
+    def __init__(self, app, key=None, saved=None):
+        super().__init__(app)
+        self.app, self.db = app, app.db
+        self.title("گزارش‌دهی")
+        self.key = None
+        self.cols, self.rows, self.note, self.shown = [], [], "", []
+        self.sort = (None, False)
+        self.params = {}
+        m = ttk.Frame(self, padding=12, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        # ---- list of reports (right)
+        side = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1, width=270)
+        side.pack(side="right", fill="y")
+        side.pack_propagate(False)
+        tk.Label(side, text="گزارش‌ها", bg=P["white"], fg=P["brown"], font=app.F["head"]).pack(anchor="e", padx=10, pady=(8, 2))
+        self.ltv = ttk.Treeview(side, show="tree", selectmode="browse")
+        self.ltv.column("#0", anchor="e", width=250)
+        self.ltv.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        self.ltv.bind("<<TreeviewSelect>>", self.on_pick)
+        sb = tk.Frame(side, bg=P["white"])
+        sb.pack(fill="x", padx=6, pady=(0, 8))
+        ttk.Button(sb, text="حذف گزارش من", style="Small.TButton", command=self.delete_saved).pack(side="left")
+        # ---- main
+        main = ttk.Frame(m, style="App.TFrame")
+        main.pack(side="right", fill="both", expand=True, padx=(0, 10))
+        head = tk.Frame(main, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        head.pack(fill="x")
+        hi = tk.Frame(head, bg=P["white"])
+        hi.pack(fill="x", padx=12, pady=8)
+        self.h_title = tk.Label(hi, text="", bg=P["white"], fg=P["brown"], font=app.F["head"])
+        self.h_title.pack(anchor="e")
+        self.h_desc = tk.Label(hi, text="", bg=P["white"], fg=P["muted"], font=app.F["small"], wraplength=680, justify="right")
+        self.h_desc.pack(anchor="e")
+        self.pf = tk.Frame(hi, bg=P["white"])
+        self.pf.pack(fill="x", pady=(8, 0))
+        bar = tk.Frame(hi, bg=P["white"])
+        bar.pack(fill="x", pady=(8, 0))
+        ttk.Button(bar, text="نمایش", style="Accent.TButton", command=self.run).pack(side="right")
+        ttk.Button(bar, text="ستون‌ها…", command=self.choose_columns).pack(side="right", padx=6)
+        ttk.Button(bar, text="ذخیره در «گزارش‌های من»…", command=self.save_mine).pack(side="right")
+        ttk.Button(bar, text="خروجی PDF", command=lambda: self.export("pdf")).pack(side="left")
+        ttk.Button(bar, text="خروجی اکسل", command=lambda: self.export("xlsx")).pack(side="left", padx=6)
+        card = tk.Frame(main, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        card.pack(fill="both", expand=True, pady=(10, 0))
+        self.tv = ttk.Treeview(card, show="headings", height=8)
+        ys = ttk.Scrollbar(card, orient="vertical", command=self.tv.yview)
+        xs = ttk.Scrollbar(card, orient="horizontal", command=self.tv.xview)
+        self.tv.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
+        ys.pack(side="left", fill="y")
+        xs.pack(side="bottom", fill="x")
+        self.tv.pack(fill="both", expand=True, padx=6, pady=6)
+        self.tv.tag_configure("tot", background=P["beige"], font=app.F["bold"])
+        self.sum = ttk.Label(main, text="", style="App.TLabel")
+        self.sum.pack(anchor="e", pady=(6, 0))
+        self.fill_list()
+        if saved:
+            self.load_saved(saved)
+        else:
+            k = key or (self.app.local.get("last_report") if self.app.local.get("last_report") in REPORT_BY_KEY else None)
+            first = next((r[0] for r in REPORTS if report_allowed(app, r)), None)
+            k = k if k and report_allowed(app, REPORT_BY_KEY[k]) else first
+            if k:
+                self.select(k)
+            else:
+                self.h_title.configure(text="دسترسی به هیچ گزارشی ندارید")
+
+    # ---- list
+    def saved_reports(self):
+        return _json_setting(self.db, "saved_reports", [])
+
+    def fill_list(self):
+        tv = self.ltv
+        tv.delete(*tv.get_children())
+        mine = [s for s in self.saved_reports() if s.get("key") in REPORT_BY_KEY and report_allowed(self.app, REPORT_BY_KEY[s["key"]])]
+        if mine:
+            g = tv.insert("", "end", iid="g:mine", text="★ گزارش‌های من", open=True)
+            for i, s in enumerate(mine):
+                tv.insert(g, "end", iid="s:%d" % i, text=s["name"])
+        groups = {}
+        for r in REPORTS:
+            if not report_allowed(self.app, r):
+                continue
+            if r[1] not in groups:
+                groups[r[1]] = tv.insert("", "end", iid="g:" + r[1], text=r[1], open=True)
+            tv.insert(groups[r[1]], "end", iid="r:" + r[0], text=r[2])
+        self._mine = mine
+
+    def on_pick(self, e=None):
+        sel = self.ltv.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        if iid.startswith("r:") and iid[2:] != self.key:
+            self.open_report(iid[2:])
+        elif iid.startswith("s:"):
+            self.load_saved(self._mine[int(iid[2:])])
+
+    def select(self, key):
+        if self.ltv.exists("r:" + key):
+            self.ltv.selection_set("r:" + key)
+            self.ltv.see("r:" + key)
+        self.open_report(key)
+
+    def open_report(self, key, params=None, cols=None, sort=None):
+        rep = REPORT_BY_KEY[key]
+        self.key = key
+        self.app.local["last_report"] = key
+        save_local(self.app.local)
+        self.h_title.configure(text=rep[2])
+        self.h_desc.configure(text=rep[3])
+        keep = ("d0", "d1", "supplier", "tag", "channel")
+        self.params = {k: v for k, v in self.params.items() if k in keep}
+        if params:
+            self.params.update(params)
+        self.build_params(rep)
+        self.forced_cols = cols
+        self.sort = tuple(sort) if sort else (None, False)
+        self.run()
+
+    # ---- parameters
+    def build_params(self, rep):
+        for w in self.pf.winfo_children():
+            w.destroy()
+        ps = rep[5]
+        W = P["white"]
+        self.vars = {}
+        F = self.app.F
+        state = {"row": None, "n": 0}
+
+        def slot():
+            """a place for one «label + field»; three per line"""
+            if state["row"] is None or state["n"] >= 3:
+                state["row"] = tk.Frame(self.pf, bg=W)
+                state["row"].pack(fill="x", pady=(4, 0))
+                state["n"] = 0
+            state["n"] += 1
+            f = tk.Frame(state["row"], bg=W)
+            f.pack(side="right", padx=(0, 18))
+            return f
+
+        def lbl(parent, t):
+            tk.Label(parent, text=t, bg=W, fg=P["brown"], font=F["small"]).pack(side="right", padx=(0, 4))
+
+        def combo(key, text, values, width=12, default="همه"):
+            f = slot()
+            lbl(f, text)
+            v = tk.StringVar(value=self.params.get(key) if self.params.get(key) in values else default)
+            cb = ttk.Combobox(f, textvariable=v, values=values, state="readonly", width=width, justify="right")
+            cb.pack(side="right")
+            cb.bind("<<ComboboxSelected>>", lambda e: self.run())
+            self.vars[key] = v
+
+        def entry(parent, key, width=8, default=""):
+            v = tk.StringVar(value=self.params.get(key) or default)
+            e = ttk.Entry(parent, textvariable=v, width=width, justify="center")
+            e.pack(side="right")
+            e.bind("<Return>", lambda ev: self.run())
+            self.vars[key] = v
+            return e
+
+        def field(key, text, width=6, default=""):
+            f = slot()
+            lbl(f, text)
+            entry(f, key, width, default)
+
+        if "dates" in ps or "date_at" in ps:
+            dr = tk.Frame(self.pf, bg=W)
+            dr.pack(fill="x")
+            pr = tk.Frame(self.pf, bg=W)
+            pr.pack(fill="x", pady=(4, 0))
+            if "dates" in ps:
+                d0, d1 = jalali_preset("این ماه")
+                lbl(dr, "از")
+                entry(dr, "d0", 11, d0)
+                tk.Label(dr, text="", bg=W, width=1).pack(side="right")
+                lbl(dr, "تا")
+                entry(dr, "d1", 11, d1)
+                presets = DATE_PRESETS
+            else:
+                lbl(dr, "موجودی در آخر روز")
+                entry(dr, "d1", 11, self.params.get("d1") or today_j())
+                presets = ("امروز", "ماه قبل")
+            for name in presets:
+                t = "آخر ماه قبل" if ("date_at" in ps and name == "ماه قبل") else name
+                ttk.Button(pr, text=t, style="Small.TButton",
+                           command=lambda n=name: self.preset(n, only_end="date_at" in ps)).pack(side="right", padx=(0, 3))
+        if "group" in ps:
+            combo("group", "گروه‌بندی بر اساس", list(SALES_GROUPS), 10, "عطر")
+        if "channel" in ps:
+            combo("channel", "کانال", ["همه", "سایت", "حضوری", "دستی"], 8)
+        if "kind" in ps:
+            combo("kind", "نوع", ["همه", "فقط فروش", "فقط برگشت"], 10)
+        if "filters" in ps:
+            if self.app.can("view_suppliers"):
+                combo("supplier", "ساپلایر", ["همه"] + sorted({r["supplier"] or "بدون ساپلایر" for r in self.app.rows}), 12)
+            combo("tag", "تگ", ["همه"] + sorted({t["name"] for r in self.app.rows for t in r["tags"]}), 12)
+        if "filters" in ps or "search" in ps:
+            field("search", "جستجو (کد یا اسم)", 16)
+        if "user" in ps:
+            combo("user", "کاربر", ["همه"] + sorted({e["user"] for e in self.db.log if e["user"]}), 14)
+        if "days" in ps:
+            field("days", "فقط تا چند روز" if self.key == "forecast" else "بدون فروش در چند روز اخیر", 5,
+                  "30" if self.key == "forecast" else "60")
+        if "cover" in ps:
+            field("cover", "پوشش چند روز (خالی = تنظیمات)", 5)
+        if "top" in ps:
+            field("top", "فقط چند ردیف اول (خالی = همه)", 5)
+        if "zero" in ps:
+            f = slot()
+            v = tk.BooleanVar(value=bool(self.params.get("zero")))
+            txt = {"sales": "عطرهای بدون فروش هم بیایند", "forecast": "بدون فروش‌ها هم بیایند"}.get(
+                self.key, "موجودی صفرها و غیرفعال‌ها هم بیایند")
+            ttk.Checkbutton(f, text=txt, variable=v, command=self.run).pack(side="right")
+            self.vars["zero"] = v
+
+    def preset(self, name, only_end=False):
+        a, b = jalali_preset(name)
+        if only_end:
+            self.vars["d1"].set(b)
+        else:
+            self.vars["d0"].set(a)
+            self.vars["d1"].set(b)
+        self.run()
+
+    def read_params(self):
+        for k, v in self.vars.items():
+            self.params[k] = v.get()
+        return self.params
+
+    # ---- run & show
+    def run(self):
+        if not self.key:
+            return
+        p = self.read_params()
+        for k in ("d0", "d1"):
+            if k in self.vars and p.get(k) and not parse_jdate(p[k]):
+                return messagebox.showwarning(self.title(), "تاریخ «%s» درست نیست (مثلاً %s)." % (p[k], today_j()), parent=self)
+        try:
+            cols, rows, note = run_report(self.app, self.key, p)
+        except Exception as e:
+            return messagebox.showerror(self.title(), "ساخت گزارش ممکن نشد:\n%s" % e, parent=self)
+        self.all_cols, self.rows, self.note = cols, rows, note
+        chosen = self.forced_cols or self.app.local.get("report_cols", {}).get(self.key)
+        by = {c["key"]: c for c in cols}
+        keys = [k for k in (chosen or []) if k in by] or [c["key"] for c in cols if c["on"]]
+        self.cols = [by[k] for k in keys]
+        self.draw()
+
+    def set_columns(self, keys):
+        self.forced_cols = None
+        d = self.app.local.setdefault("report_cols", {})
+        d[self.key] = keys
+        save_local(self.app.local)
+        by = {c["key"]: c for c in self.all_cols}
+        self.cols = [by[k] for k in keys if k in by]
+        self.draw()
+
+    def choose_columns(self):
+        if self.key:
+            ReportColumnsDialog(self, self.all_cols, [c["key"] for c in self.cols])
+
+    def shown_rows(self):
+        rows = list(self.rows)
+        k, rev = self.sort
+        if k:
+            c = next((c for c in self.all_cols if c["key"] == k), None)
+            if c:
+                rows.sort(key=lambda r: report_sort_val(c, r.get(k)), reverse=rev)
+        top = num(self.params.get("top"))
+        if top and top > 0:
+            rows = rows[:int(top)]
+        return rows
+
+    def draw(self):
+        tv = self.tv
+        tv.delete(*tv.get_children())
+        cols = self.cols
+        ids = ["c%d" % i for i in range(len(cols))]
+        tv.configure(columns=ids, displaycolumns=list(reversed(ids)))
+        k, rev = self.sort
+        for cid, c in zip(ids, cols):
+            arrow = (" ▼" if rev else " ▲") if c["key"] == k else ""
+            tv.heading(cid, text=c["label"] + arrow, command=lambda key=c["key"]: self.sort_by(key))
+            tv.column(cid, width=max(60, int(c["w"] * 95)), anchor="e" if c["kind"] == "text" else "center",
+                      stretch=c["kind"] == "text")
+        rows = self.shown_rows()
+        self.shown = rows
+        for r in rows[:5000]:
+            tv.insert("", "end", values=[report_cell(c, r.get(c["key"])) for c in cols])
+        tot = report_totals(self.app, cols, rows)
+        if tot:
+            tv.insert("", "end", tags=("tot",), values=[("جمع" if i == 0 else report_cell(c, tot.get(c["key"])) if c["key"] in tot else "")
+                                                        for i, c in enumerate(cols)])
+        txt = "%d ردیف" % len(rows)
+        if len(rows) > 5000:
+            txt += " (۵۰۰۰ ردیف اول نمایش داده شده؛ خروجی همه را دارد)"
+        if self.note:
+            txt += "   ·   " + self.note
+        self.sum.configure(text=txt)
+
+    def sort_by(self, key):
+        k, rev = self.sort
+        self.sort = (key, not rev if k == key else (next((c["kind"] for c in self.cols if c["key"] == key), "") not in ("text", "code", "date", "datetime")))
+        self.draw()
+
+    # ---- export
+    def export(self, kind):
+        if not self.key:
+            return
+        rep = REPORT_BY_KEY[self.key]
+        title = rep[2]
+        desc = report_desc(self.params, rep)
+        fname = "%s-%s.%s" % (re.sub(r"[\\/:*?\"<>|()«»]", "", title).replace(" ", "-"), today_j().replace("/", "-"), kind)
+        p = filedialog.asksaveasfilename(parent=self, defaultextension="." + kind, initialfile=fname,
+                                         filetypes=[("PDF", "*.pdf")] if kind == "pdf" else [("Excel", "*.xlsx")])
+        if not p:
+            return
+        rows = self.shown_rows()
+        tot = report_totals(self.app, self.cols, rows)
+        lines = [desc, self.note]
+        try:
+            if kind == "pdf":
+                write_report_pdf(p, title, lines, self.cols, rows, tot, display_name(self.app.user))
+            else:
+                write_report_excel(p, title, lines + ["ساخته‌شده: %s%s" % (jdate(now_iso(), True), ("  ·  " + display_name(self.app.user))
+                                                                            if self.app.user is not None else "")],
+                                   self.cols, rows, tot)
+        except Exception as e:
+            return messagebox.showerror(self.title(), "ساخت فایل ممکن نشد:\n%s" % e, parent=self)
+        L.open_path(p)
+
+    # ---- saved reports («گزارش‌های من», shared by every computer)
+    def save_mine(self):
+        if not self.key:
+            return
+        from tkinter import simpledialog
+        rep = REPORT_BY_KEY[self.key]
+        name = simpledialog.askstring(self.title(), "اسم این گزارش (با همین فیلترها، ستون‌ها و ترتیب):",
+                                      initialvalue=rep[2], parent=self)
+        if not name or not name.strip():
+            return
+        p = dict(self.read_params())
+        p.pop("d0", None)
+        p.pop("d1", None)
+        lst = [s for s in self.saved_reports() if s.get("name") != name.strip()]
+        lst.append(dict(name=name.strip(), key=self.key, params=p, cols=[c["key"] for c in self.cols], sort=list(self.sort),
+                        by=display_name(self.app.user) if self.app.user is not None else ""))
+        self.db.save_settings({"saved_reports": json.dumps(lst, ensure_ascii=False)})
+        self.fill_list()
+        self.app.toast("✓ «%s» در «گزارش‌های من» ذخیره شد (بازه‌ی تاریخ هر بار از نو انتخاب می‌شود)" % name.strip())
+
+    def load_saved(self, s):
+        self.params = dict(s.get("params") or {})
+        if self.ltv.exists("r:" + s["key"]):
+            self.ltv.selection_set(())
+        self.open_report(s["key"], self.params, s.get("cols"), s.get("sort"))
+        self.h_title.configure(text="★ %s" % s["name"])
+
+    def delete_saved(self):
+        sel = self.ltv.selection()
+        if not sel or not sel[0].startswith("s:"):
+            return messagebox.showinfo(self.title(), "یکی از «گزارش‌های من» را انتخاب کنید.", parent=self)
+        s = self._mine[int(sel[0][2:])]
+        if not messagebox.askyesno(self.title(), "«%s» حذف شود؟" % s["name"], parent=self):
+            return
+        lst = [x for x in self.saved_reports() if x.get("name") != s["name"]]
+        self.db.save_settings({"saved_reports": json.dumps(lst, ensure_ascii=False)})
+        self.fill_list()
+
+
+# =========================================================================== data import / export centre (3.5)
+def write_data_template(path, title, head, widths, rows=(), help_cols=(), examples=(), notes=(), lists=None):
+    """
+    One consistent Excel format for every group import:
+      sheet 1 = the sheet the program reads (header + optional prefilled rows only — no samples to delete),
+      «راهنما» = what each column means, «نمونه» = a filled-in example.
+    lists: {column index (0-based): [allowed values]} -> drop-down lists in sheet 1.
+    """
+    import openpyxl
+    from openpyxl.worksheet.datavalidation import DataValidation
+    from openpyxl.styles import Font as XFont, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = title[:28]
+    ws.sheet_view.rightToLeft = True
+    ws.append(head)
+    for r in rows:
+        ws.append(list(r))
+    n = max(ws.max_row + 300, 1500)
+    for ci, values in (lists or {}).items():
+        dv = DataValidation(type="list", formula1='"%s"' % ",".join(values), allow_blank=True)
+        dv.error = "از لیست انتخاب کنید"
+        ws.add_data_validation(dv)
+        col_l = get_column_letter(ci + 1)
+        dv.add("%s2:%s%d" % (col_l, col_l, n))
+    _xl_style(ws, 1, len(head), widths)
+    ws.freeze_panes = "A2"
+    for j, (h, req, _) in enumerate(help_cols, 1):
+        if req and j <= len(head):
+            ws.cell(1, j).font = XFont(bold=True, color="FFFFFF")
+            ws.cell(1, j).fill = PatternFill("solid", fgColor="8A4F1D")
+    wi = wb.create_sheet("راهنما")
+    wi.sheet_view.rightToLeft = True
+    wi.append(["ستون", "اجباری", "توضیح"])
+    for h, req, note in help_cols:
+        wi.append([h, "بله" if req else "", note])
+    wi.append([])
+    for line in tuple(notes) + (
+            "برنامه فقط برگه‌ی اول («%s») را می‌خواند؛ این برگه و «نمونه» فقط برای راهنمایی است." % ws.title,
+            "کد عطر را فقط عدد بنویسید (مثلاً 275). برنامه دقیقاً همان کد را می‌گیرد: 275 هیچ‌وقت 1275 یا 2750 نمی‌شود. "
+            "«275 — اسم عطر» هم درست خوانده می‌شود.",
+            "ستون «اسم» فقط برای راحتی خواندن شماست و برنامه از آن استفاده نمی‌کند.",
+            "ردیف‌های خالی نادیده گرفته می‌شوند. قبل از ثبت، برنامه همه‌ی ردیف‌ها را نشان می‌دهد و ردیف‌های غلط را قرمز می‌کند.",
+            "بعد از ثبت، کل فایل با یک «لغو» برمی‌گردد (از پیام پایین صفحه یا «تاریخچه‌ی ثبت‌ها»)."):
+        wi.append([line])
+        wi.cell(wi.max_row, 1).alignment = Alignment(wrap_text=True)
+    _xl_style(wi, 1, 3, [26, 9, 90])
+    if examples:
+        we = wb.create_sheet("نمونه")
+        we.sheet_view.rightToLeft = True
+        we.append(head)
+        for r in examples:
+            we.append(list(r))
+        _xl_style(we, 1, len(head), widths)
+    wb.save(path)
+
+
+def _perf_list(app, active=True):
+    return sorted([r for r in app.rows if r["active"] or not active], key=lambda r: code_key(r["code"]))
+
+
+def _code_cell(c):
+    return int(c) if str(c).isdigit() else c
+
+
+def tpl_bulk(app, path, full):
+    head = BULK_HEAD
+    rows = [[_code_cell(r["code"]), _pname(r)] for r in _perf_list(app)] if full else []
+    write_data_template(
+        path, "ورود و خروج", head, [12, 34, 18, 10, 16, 12, 16, 24], rows,
+        help_cols=[("کد / کالا", True, "کد عطر (فقط عدد)، یا اسم ماده‌ی اولیه دقیقاً مثل «مواد اولیه و ملزومات»")] +
+                  [("اسم (فقط برای خواندن)", False, "برنامه از آن استفاده نمی‌کند")] +
+                  [("عملیات", False, "از لیست انتخاب کنید: " + "، ".join("%s (%s)" % (n, h) for _, n, _, h in BULK_OPS) +
+                    ". اگر خالی بماند، عملیاتی که موقع ورود انتخاب می‌کنید به کار می‌رود.")] +
+                  [("مقدار", True, "گرم برای اویل و ادج‌شده؛ تعداد شیشه برای فروش؛ واحد خود ماده برای مواد اولیه. "
+                                   "ردیفی که مقدار ندارد نادیده گرفته می‌شود.")] +
+                  [("حجم (برای فروش)", False, "فقط برای فروش و برگشت: ۱۰/۳۰/۵۰/۱۰۰ میل یا بادی ۸۰/۱۵۰")] +
+                  [("قیمت واحد", False, "برای ورود اویل یا ماده (به ازای هر گرم / واحد)")] +
+                  [("ساپلایر", False, "اسم ساپلایر برای ورودها")] + [("توضیح", False, "دلیل خروج، کانال فروش و…")],
+        examples=[[24, "اورتو پاریسی مگامار", "ادج", 200], [24, "", "ورود اویل", 500, None, 1500, "afrand"],
+                  ["والف ۵۰", "", "ورود ماده اولیه", 300], [275, "", "فروش", 2, "۳۰ میل", None, None, "نمایشگاه"],
+                  [1275, "", "خروج ادج‌شده", 15, None, None, None, "ضایعات"]],
+        lists={2: [n for _, n, _, _ in BULK_OPS], 4: ["۱۰ میل", "۳۰ میل", "۵۰ میل", "۱۰۰ میل", "بادی ۸۰", "بادی ۱۵۰"]})
+
+
+RECEIVE_HEAD = ["کد یا اسم کالا", "اسم (فقط برای خواندن)", "نوع (اویل / ادج‌شده / ماده)", "مقدار", "قیمت واحد", "ساپلایر"]
+
+
+def tpl_receive(app, path, full):
+    rows = [[_code_cell(r["code"]), _pname(r), "اویل"] for r in _perf_list(app)] if full else []
+    write_data_template(
+        path, "ورود کالا", RECEIVE_HEAD, [14, 34, 22, 10, 12, 16], rows,
+        help_cols=[("کد یا اسم کالا", True, "کد عطر (فقط عدد) یا اسم ماده‌ی اولیه"), ("اسم (فقط برای خواندن)", False, ""),
+                   ("نوع (اویل / ادج‌شده / ماده)", False, "خالی = اویل"), ("مقدار", True, "گرم برای عطر، واحد خود ماده برای مواد"),
+                   ("قیمت واحد", False, "قیمت خرید هر گرم / واحد"), ("ساپلایر", False, "")],
+        examples=[[24, "اورتو پاریسی مگامار", "اویل", 250, 1500, "afrand"], [275, "", "ادج‌شده", 100], ["والف ۵۰", "", "ماده", 500, 4000]],
+        lists={2: ["اویل", "ادج‌شده", "ماده"]})
+
+
+def tpl_stock(app, path, full):
+    write_stock_template(app.db, path, app.rows)
+
+
+COUNT_HEAD = ["کد عطر", "اسم عطر", "موجودی اویل (گرم)", "موجودی ادج‌شده (گرم)"] + ["شیشه آماده %s" % n for _, n in SIZE_KEYS]
+
+
+def tpl_count(app, path, full):
+    rows = [[_code_cell(r["code"]), _pname(r), round(r["oil"] or 0, 1), round(r["edged"] or 0, 1)] +
+            [r.get("r_" + k) or None for k, _, _ in READY_SIZES] for r in _perf_list(app)]
+    write_data_template(
+        path, "انبارگردانی", COUNT_HEAD, [9, 34, 16, 18] + [12] * 6, rows,
+        help_cols=[("کد عطر", True, ""), ("اسم عطر", False, "برای خواندن")] +
+                  [("موجودی اویل (گرم)", False, "عدد شمرده‌شده؛ موجودی فعلی برنامه پیش‌فرض نوشته شده. فقط عددهایی را که شمردید عوض کنید.")] +
+                  [("موجودی ادج‌شده (گرم)", False, "مثل بالا")] + [("شیشه آماده …", False, "تعداد شیشه‌ی آماده‌ی هر حجم")],
+        notes=("عددهای این فایل جایگزین موجودی برنامه می‌شوند (فقط هر جا که با برنامه فرق دارد).",))
+
+
+def tpl_prices(app, path, full):
+    head = ["کد عطر", "اسم عطر", "ساپلایر", "آخرین قیمت ثبت‌شده (برای مقایسه)", "قیمت خرید جدید"]
+    rows = [[_code_cell(r["code"]), _pname(r), r["supplier"] or "", r["prices"][-1]["price"] if r["prices"] else None, None]
+            for r in _perf_list(app)]
+    write_data_template(
+        path, "قیمت خرید", head, [9, 34, 16, 22, 16], rows,
+        help_cols=[("کد عطر", True, ""), ("اسم عطر", False, ""), ("ساپلایر", False, "اگر عوض شده، اسم تازه را بنویسید"),
+                   ("آخرین قیمت ثبت‌شده", False, "فقط برای مقایسه؛ خوانده نمی‌شود"),
+                   ("قیمت خرید جدید", True, "قیمت هر گرم اویل. خالی = بدون تغییر. قیمت‌های قبلی در تاریخچه می‌مانند.")])
+
+
+def tpl_newperf(app, path, full):
+    head = ["کد عطر", "اسم عطر", "برند", "ساپلایر", "تگ‌ها", "توضیحات", "موجودی اویل (گرم)", "موجودی ادج‌شده (گرم)"]
+    write_data_template(
+        path, "عطر جدید", head, [9, 30, 18, 16, 20, 30, 16, 18], [],
+        help_cols=[("کد عطر", True, "کد تازه (اگر کد در برنامه باشد، همان عطر به‌روز می‌شود)"), ("اسم عطر", True, ""),
+                   ("برند", False, ""), ("ساپلایر", False, "اگر در برنامه نباشد ساخته می‌شود"),
+                   ("تگ‌ها", False, "با کاما جدا کنید"), ("توضیحات", False, ""), ("موجودی اویل (گرم)", False, ""),
+                   ("موجودی ادج‌شده (گرم)", False, "")],
+        examples=[[1700, "Bal d'Afrique", "Byredo", "afrand", "پرفروش", "", 300, 0]])
+
+
+READY_HEAD = ["کد عطر", "اسم (فقط برای خواندن)", "حجم", "تعداد", "کار", "توضیح"]
+READY_SHORT = (("pack", "بسته‌بندی"), ("in", "ورود آماده"), ("out", "خروج آماده"), ("unpack", "باز کردن"))
+
+
+def tpl_ready(app, path, full):
+    rows = [[_code_cell(r["code"]), _pname(r)] for r in _perf_list(app)] if full else []
+    write_data_template(
+        path, "عطرهای آماده", READY_HEAD, [9, 34, 12, 8, 14, 26], rows,
+        help_cols=[("کد عطر", True, ""), ("اسم", False, ""), ("حجم", True, "۱۰/۳۰/۵۰/۱۰۰ میل یا بادی ۸۰/۱۵۰"),
+                   ("تعداد", True, "تعداد شیشه (عدد صحیح)"),
+                   ("کار", False, "بسته‌بندی (از ادج‌شده کم شود)، ورود آماده (کم نشود)، خروج آماده (خراب، هدیه…)، "
+                                  "باز کردن (برگشت به ادج‌شده). خالی = بسته‌بندی"), ("توضیح", False, "")],
+        examples=[[275, "", "۳۰ میل", 4, "بسته‌بندی"], [24, "", "۱۰ میل", 10, "بسته‌بندی"]],
+        lists={2: [n for _, n in SIZE_KEYS], 4: [n for _, n in READY_SHORT]})
+
+
+TESTER_HEAD = ["کد عطر", "اسم (فقط برای خواندن)", "مقدار", "واحد", "تاریخ", "توضیح"]
+
+
+def tpl_testers(app, path, full):
+    rows = [[_code_cell(r["code"]), _pname(r)] for r in _perf_list(app)] if full else []
+    write_data_template(
+        path, "تستر فروشگاه", TESTER_HEAD, [9, 34, 10, 8, 12, 26], rows,
+        help_cols=[("کد عطر", True, ""), ("اسم", False, ""), ("مقدار", True, "مقداری که در تستر ریخته شد"),
+                   ("واحد", False, "میل یا گرم (خالی = میل)"), ("تاریخ", False, "مثلاً %s (خالی = امروز)" % today_j()), ("توضیح", False, "")],
+        examples=[[275, "", 15, "میل", today_j()]], lists={3: ["میل", "گرم"]})
+
+
+def parse_ready_excel(app, path):
+    rows = read_table(path)
+    hi, h = find_header(rows, ["کد", "تعداد"])
+    if hi is None:
+        raise ValueError("ستون‌های «کد عطر» و «تعداد» پیدا نشد. از فرمت «عطرهای آماده» استفاده کنید.")
+    cc, cv, cn, co, cnote = col(h, "کد عطر", "کد"), col(h, "حجم"), col(h, "تعداد"), col(h, "کار", "عملیات"), col(h, "توضیح")
+    perf = _perf_map(app)
+    lines, bad = [], []
+    for i, r in enumerate(rows[hi + 1:], start=hi + 2):
+        g = lambda c: (r[c] if c is not None and c < len(r) else None)
+        n = num(g(cn))
+        if g(cc) in (None, "") or not n:
+            continue
+        code = typed_code(g(cc)) or clean_code(g(cc))
+        if code not in perf:
+            bad.append("ردیف %d: کد «%s» در برنامه نیست" % (i, g(cc)))
+            continue
+        v = parse_volume(g(cv))
+        if not v:
+            bad.append("ردیف %d: حجم «%s» درست نیست" % (i, g(cv) or ""))
+            continue
+        if n <= 0 or n != int(n):
+            bad.append("ردیف %d: تعداد باید عدد صحیح مثبت باشد" % i)
+            continue
+        t = str(g(co) or "")
+        op = "unpack" if "باز" in t else ("in" if "ورود" in t else ("out" if ("خروج" in t or "خراب" in t) else "pack"))
+        lines.append(dict(code=code, rk=size_key(*v), n=int(n), op=op, note=str(g(cnote) or "").strip(),
+                          label=item_label(perf[code])))
+    return lines, bad
+
+
+def parse_tester_excel(app, path):
+    rows = read_table(path)
+    hi, h = find_header(rows, ["کد", "مقدار"])
+    if hi is None:
+        raise ValueError("ستون‌های «کد عطر» و «مقدار» پیدا نشد. از فرمت «تستر فروشگاه» استفاده کنید.")
+    cc, cq, cu, cd, cnote = col(h, "کد عطر", "کد"), col(h, "مقدار"), col(h, "واحد"), col(h, "تاریخ"), col(h, "توضیح")
+    perf = _perf_map(app)
+    db = app.db
+    lines, bad = [], []
+    for i, r in enumerate(rows[hi + 1:], start=hi + 2):
+        g = lambda c: (r[c] if c is not None and c < len(r) else None)
+        q = num(g(cq))
+        if g(cc) in (None, "") or not q:
+            continue
+        code = typed_code(g(cc)) or clean_code(g(cc))
+        p = perf.get(code)
+        if not p:
+            bad.append("ردیف %d: کد «%s» در برنامه نیست" % (i, g(cc)))
+            continue
+        dv = g(cd)
+        if isinstance(dv, datetime.datetime):
+            d = dv.strftime("%Y-%m-%d") + " 12:00:00"
+        else:
+            d = parse_jdate(str(dv)) if dv not in (None, "") else now_iso()
+        if not d:
+            bad.append("ردیف %d: تاریخ «%s» درست نیست" % (i, dv))
+            continue
+        dens = db.par(p, "density")
+        gram = "گرم" in str(g(cu) or "")
+        ml, gr = (q / dens if dens else q, q) if gram else (q, q * dens)
+        lines.append(dict(code=code, label=item_label(p), ml=ml, g=gr, ts=d, note=str(g(cnote) or "").strip(),
+                          cost=tester_cost(db, p, gr, d)))
+    return lines, bad
+
+
+def export_all_data(app, path):
+    """every table in one Excel file (a readable backup, for the general manager)"""
+    import openpyxl
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for t, title in (("perfumes", "عطرها"), ("movements", "حرکت‌ها"), ("batches", "ثبت‌ها"), ("prices", "قیمت‌ها"),
+                     ("suppliers", "ساپلایرها"), ("tags", "تگ‌ها"), ("perfume_tags", "تگ عطرها"), ("materials", "مواد"),
+                     ("mat_moves", "حرکت مواد"), ("orders", "سفارش‌ها"), ("order_lines", "اقلام سفارش"), ("files", "فایل‌ها")):
+        try:
+            rs = app.db.q("SELECT * FROM %s" % t)
+        except Exception:
+            continue
+        ws = wb.create_sheet(title)
+        ws.sheet_view.rightToLeft = True
+        if rs:
+            keys = list(rs[0].keys())
+            ws.append(keys)
+            for r in rs:
+                ws.append([r[k] for k in keys])
+            _xl_style(ws, 1, len(keys), [14] * len(keys))
+    wb.save(path)
+
+
+# key, group, title, permission, what it does, templates [(button, fn, full)], import kind, file types
+DATA_TYPES = (
+    ("ops", "ورود گروهی", "ورود و خروج انبار", "bulk",
+     "ادج، ورود اویل و عطر ادج‌شده، خروج و ضایعات، ورود و خروج مواد اولیه، فروش و برگشت دستی — همه در یک فایل.",
+     (("فرمت خالی", tpl_bulk, False), ("فرمت با همه‌ی عطرها", tpl_bulk, True)), "bulk", "excel"),
+    ("receive", "ورود گروهی", "ورود کالا (خرید)", "receive",
+     "رسیدن اویل، عطر ادج‌شده و مواد اولیه با قیمت و ساپلایر.",
+     (("فرمت خالی", tpl_receive, False), ("فرمت با همه‌ی عطرها", tpl_receive, True)), "receive", "excel"),
+    ("sales", "ورود گروهی", "فروش روزانه (سایت و حضوری)", "sales",
+     "همان فایل‌هایی که سایت و نرم‌افزار حسابداری می‌دهند: PDF «لیست تجمیعی انبارداری» سایت و اکسل «جزییات فروش» حضوری. "
+     "فرمت جدا لازم ندارد؛ چند فایل را با هم انتخاب کنید.", (), "sales", "sales"),
+    ("ready", "ورود گروهی", "عطرهای آماده (بسته‌بندی)", "ready",
+     "بسته‌بندی گروهی شیشه‌های آماده یا اصلاح تعدادشان.",
+     (("فرمت خالی", tpl_ready, False), ("فرمت با همه‌ی عطرها", tpl_ready, True)), "ready", "excel"),
+    ("testers", "ورود گروهی", "پر کردن تستر فروشگاه", "testers",
+     "چند تستر ویترین را یک‌جا ثبت کنید (از عطر ادج‌شده کم می‌شود).",
+     (("فرمت خالی", tpl_testers, False), ("فرمت با همه‌ی عطرها", tpl_testers, True)), "testers", "excel"),
+    ("count", "ورود گروهی", "انبارگردانی (شمارش)", "count",
+     "فرمت با موجودی فعلی همه‌ی عطرها پر شده؛ فقط عددهایی را که شمردید عوض کنید.",
+     (("فرمت با موجودی فعلی", tpl_count, True),), "stock", "excel"),
+    ("prices", "ورود گروهی", "قیمت خرید اویل", "prices",
+     "قیمت‌های تازه‌ی خرید را یک‌جا وارد کنید؛ قیمت‌های قبلی در تاریخچه می‌مانند.",
+     (("فرمت با همه‌ی عطرها", tpl_prices, True),), "stock", "excel"),
+    ("newperf", "ورود گروهی", "تعریف عطر جدید (گروهی)", "new_perfume",
+     "چند عطر تازه را با کد، اسم، برند، ساپلایر و تگ یک‌جا اضافه کنید.",
+     (("فرمت خالی", tpl_newperf, False),), "stock", "excel"),
+    ("stock", "ورود گروهی", "مشخصات کامل عطرها", "count",
+     "همه‌ی ستون‌ها: موجودی، ساپلایر، تگ، توضیح، چگالی، نسبت الکل، گرم بادی‌ها، هدف سفارش و آماده‌ها.",
+     (("فرمت با اطلاعات فعلی", tpl_stock, True),), "stock", "excel"),
+    ("exp_stock", "خروجی", "لیست موجودی (اکسل)", "export",
+     "همه‌ی عطرها با موجودی، فروش، روز تا اتمام و… (ستون‌های قیمت و ساپلایر فقط برای کسی که اجازه دارد).", (), "exp_stock", None),
+    ("exp_reports", "خروجی", "گزارش‌ها (اکسل و PDF)", "reports",
+     "فروش، مصرف، موجودی در تاریخ، پیش‌بینی، سفارش پیشنهادی، ارزش انبار و… با فیلتر و ستون‌های دلخواه.", (), "reports", None),
+    ("exp_all", "خروجی", "پشتیبان کامل داده‌ها (اکسل)", "users",
+     "همه‌ی جدول‌های برنامه در یک فایل اکسل (فقط مدیر کل).", (), "exp_all", None),
+)
+DATA_BY_KEY = {d[0]: d for d in DATA_TYPES}
+DATA_HELP = {
+    "ops": [("کد / کالا", "اجباری", "کد عطر یا اسم ماده"), ("عملیات", "", "از لیست؛ خالی = عملیات پیش‌فرض"),
+            ("مقدار", "اجباری", "گرم / تعداد شیشه / واحد ماده"), ("حجم", "", "فقط فروش و برگشت"),
+            ("قیمت واحد، ساپلایر، توضیح", "", "اختیاری")],
+    "receive": [("کد یا اسم کالا", "اجباری", ""), ("نوع", "", "اویل / ادج‌شده / ماده؛ خالی = اویل"), ("مقدار", "اجباری", ""),
+                ("قیمت واحد، ساپلایر", "", "اختیاری")],
+    "sales": [("PDF سایت", "", "هر ردیف: بارکد = کد عطر، حجم، تعداد (بارکد با رقم فارسی هم خوانده می‌شود)"),
+              ("اکسل حضوری", "", "ستون‌های «کد» (مثل 541-50 یا B491 / BS397 برای بادی) و «تعداد»"),
+              ("کالای ناشناخته", "", "در صفحه‌ی بعد با دوبار کلیک وصلش کنید؛ برنامه یاد می‌گیرد")],
+    "ready": [("کد عطر", "اجباری", ""), ("حجم", "اجباری", ""), ("تعداد", "اجباری", ""), ("کار", "", "خالی = بسته‌بندی")],
+    "testers": [("کد عطر", "اجباری", ""), ("مقدار", "اجباری", ""), ("واحد", "", "میل / گرم"), ("تاریخ", "", "خالی = امروز")],
+    "count": [("کد عطر", "اجباری", ""), ("موجودی اویل / ادج‌شده (گرم)", "", "جایگزین موجودی برنامه"),
+              ("شیشه آماده‌ها", "", "تعداد هر حجم")],
+    "prices": [("کد عطر", "اجباری", ""), ("قیمت خرید جدید", "اجباری", "خالی = بدون تغییر"), ("ساپلایر", "", "")],
+    "newperf": [("کد عطر", "اجباری", ""), ("اسم عطر", "اجباری", ""), ("برند، ساپلایر، تگ‌ها، توضیحات، موجودی", "", "اختیاری")],
+    "stock": [("کد عطر", "اجباری", ""), ("بقیه‌ی ستون‌ها", "", "خالی = دست نمی‌خورد")],
+}
+
+
+def data_type_allowed(app, d):
+    return is_admin(app.user) if d[3] == "users" else app.can(d[3])
+
+
+class DataCenterPage(Page):
+    """one page for every Excel/PDF import and export: pick what, get its format, give the file back"""
+    KEY = "data"
+
+    def __init__(self, app, key=None, op=None):
+        super().__init__(app)
+        self.app, self.db = app, app.db
+        self.title("ورود و خروج داده")
+        self.key = None
+        self.op_default = op or "ادج"
+        m = ttk.Frame(self, padding=12, style="App.TFrame")
+        m.pack(fill="both", expand=True)
+        F = app.F
+        side = tk.Frame(m, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1, width=290)
+        side.pack(side="right", fill="y")
+        side.pack_propagate(False)
+        tk.Label(side, text="چه چیزی؟", bg=P["white"], fg=P["brown"], font=F["head"]).pack(anchor="e", padx=10, pady=(8, 2))
+        self.ltv = ttk.Treeview(side, show="tree", selectmode="browse")
+        self.ltv.column("#0", anchor="e", width=270)
+        self.ltv.pack(fill="both", expand=True, padx=6, pady=(0, 8))
+        self.ltv.bind("<<TreeviewSelect>>", self.on_pick)
+        groups = {}
+        first = None
+        for d in DATA_TYPES:
+            if not data_type_allowed(app, d):
+                continue
+            if d[1] not in groups:
+                groups[d[1]] = self.ltv.insert("", "end", iid="g:" + d[1], text=d[1], open=True)
+            self.ltv.insert(groups[d[1]], "end", iid=d[0], text=d[2])
+            first = first or d[0]
+        self.main = tk.Frame(m, bg=P["app"])
+        self.main.pack(side="right", fill="both", expand=True, padx=(0, 10))
+        k = key if key in DATA_BY_KEY and self.ltv.exists(key) else (
+            app.local.get("last_data") if app.local.get("last_data") and self.ltv.exists(app.local.get("last_data")) else first)
+        if k:
+            self.ltv.selection_set(k)
+            self.ltv.see(k)
+            self.show(k)
+        else:
+            tk.Label(self.main, text="دسترسی به ورود یا خروج داده را ندارید.", bg=P["app"], fg=P["muted"],
+                     font=F["head"]).pack(pady=40)
+
+    def on_pick(self, e=None):
+        sel = self.ltv.selection()
+        if sel and not sel[0].startswith("g:") and sel[0] != self.key:
+            self.show(sel[0])
+
+    def card(self, title, num_=None):
+        c = tk.Frame(self.main, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+        c.pack(fill="x", pady=(0, 10))
+        i = tk.Frame(c, bg=P["white"])
+        i.pack(fill="x", padx=14, pady=10)
+        tk.Label(i, text=("%s) %s" % (num_, title)) if num_ else title, bg=P["white"], fg=P["brown"],
+                 font=self.app.F["head"]).pack(anchor="e")
+        return i
+
+    def show(self, key):
+        d = DATA_BY_KEY[key]
+        self.key = key
+        self.app.local["last_data"] = key
+        save_local(self.app.local)
+        for w in self.main.winfo_children():
+            w.destroy()
+        F, W = self.app.F, P["white"]
+        top = self.card(d[2])
+        tk.Label(top, text=d[4], bg=W, fg=P["muted"], font=F["base"], wraplength=640, justify="right").pack(anchor="e")
+        kind = d[6]
+        if d[1] == "خروجی":
+            bb = tk.Frame(top, bg=W)
+            bb.pack(anchor="e", pady=(10, 0))
+            ttk.Button(bb, text={"exp_stock": "ساخت فایل اکسل…", "reports": "رفتن به «گزارش‌دهی»",
+                                 "exp_all": "ساخت فایل پشتیبان…"}[kind], style="Accent.TButton",
+                       command=lambda: self.do_export(kind)).pack(side="right")
+            return
+        n = 1
+        if d[5]:
+            c1 = self.card("فرمت را بگیرید و پر کنید", n)
+            n += 1
+            bb = tk.Frame(c1, bg=W)
+            bb.pack(anchor="e", pady=(6, 0))
+            for lbl, fn, full in d[5]:
+                ttk.Button(bb, text=lbl + "…", command=lambda fn=fn, full=full, lbl=lbl: self.template(fn, full, lbl)).pack(side="right", padx=(0, 6))
+            tk.Label(c1, text="برنامه فقط برگه‌ی اول فایل را می‌خواند؛ توضیح ستون‌ها در برگه‌ی «راهنما» و یک نمونه‌ی پرشده در "
+                              "برگه‌ی «نمونه» است. کد عطر را فقط عدد بنویسید (مثلاً 275): دقیقاً همان کد گرفته می‌شود و با "
+                              "1275 یا 2750 قاطی نمی‌شود.",
+                     bg=W, fg=P["muted"], font=F["small"], wraplength=640, justify="right").pack(anchor="e", pady=(6, 0))
+        c3 = self.card("فایل را بدهید و بررسی کنید", n)
+        bb = tk.Frame(c3, bg=W)
+        bb.pack(fill="x", pady=(6, 0))
+        ttk.Button(bb, text="انتخاب فایل…", style="Accent.TButton", command=self.pick).pack(side="right")
+        if kind == "bulk":
+            tk.Label(bb, text="عملیات ردیف‌های بدون «عملیات»:", bg=W, fg=P["brown"], font=F["small"]).pack(side="right", padx=(16, 4))
+            self.op = tk.StringVar(value=self.op_default)
+            ttk.Combobox(bb, textvariable=self.op, values=[nm for _, nm, _, _ in BULK_OPS], state="readonly", width=16,
+                         justify="right").pack(side="right")
+        drop = tk.Label(c3, text="یا فایل را اینجا بکشید و رها کنید", bg=P["app"], fg=P["muted"], font=F["small"],
+                        relief="groove", bd=1)
+        if enable_dnd(self.app, drop, lambda ps: self.load(ps)):
+            drop.pack(fill="x", pady=(8, 0), ipady=8)
+        tk.Label(c3, text="صفحه‌ی بعد همه‌ی ردیف‌ها، موجودی قبل و بعد و ردیف‌های غلط (قرمز) را نشان می‌دهد؛ "
+                          "تا «ثبت» را نزنید چیزی عوض نمی‌شود.", bg=W, fg=P["muted"], font=F["small"],
+                 wraplength=640, justify="right").pack(anchor="e", pady=(6, 0))
+        help_ = DATA_HELP.get(key, [])
+        if help_:
+            c2 = tk.Frame(self.main, bg=P["white"], highlightbackground=P["beige"], highlightthickness=1)
+            c2.pack(fill="both", expand=True)
+            tk.Label(c2, text="ستون‌ها" if d[5] else "فایل‌ها چه شکلی‌اند", bg=W, fg=P["brown"], font=F["head"]).pack(anchor="e", padx=14, pady=(8, 0))
+            tv = ttk.Treeview(c2, columns=("note", "req", "col"), show="headings", height=len(help_))
+            for c, h, w in (("col", "ستون", 190), ("req", "", 60), ("note", "توضیح", 380)):
+                tv.heading(c, text=h)
+                tv.column(c, width=w, anchor="e" if c != "req" else "center", stretch=c == "note")
+            for a_, b_, c_ in help_:
+                tv.insert("", "end", values=(c_, b_, a_))
+            tv.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+
+    def template(self, fn, full, lbl):
+        d = DATA_BY_KEY[self.key]
+        p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                         initialfile="فرمت-%s-%s.xlsx" % (re.sub(r"[\\/:*?\"<>|()]", "", d[2]).replace(" ", "-"),
+                                                                          today_j().replace("/", "-")),
+                                         filetypes=[("Excel", "*.xlsx")])
+        if not p:
+            return
+        try:
+            fn(self.app, p, full)
+        except Exception as e:
+            return messagebox.showerror(self.title(), "ساخت فایل ممکن نشد:\n%s" % e, parent=self)
+        L.open_path(p)
+
+    def pick(self):
+        d = DATA_BY_KEY[self.key]
+        if d[7] == "sales":
+            ps = filedialog.askopenfilenames(parent=self, title="فایل‌های فروش (PDF سایت یا اکسل حضوری)",
+                                             filetypes=[("فروش", "*.pdf *.xlsx *.xls *.csv"), ("همه", "*.*")])
+            if ps:
+                self.load(list(ps))
+            return
+        p = filedialog.askopenfilename(parent=self, filetypes=[("Excel", "*.xlsx *.xls *.csv"), ("همه", "*.*")])
+        if p:
+            self.load([p])
+
+    def load(self, paths):
+        if not paths:
+            return
+        d = DATA_BY_KEY[self.key]
+        kind, app = d[6], self.app
+        p = paths[0]
+        if kind == "sales":
+            return SalesImportWindow(app, list(paths))
+        if kind == "bulk":
+            op = {nm: k for k, nm, _, _ in BULK_OPS}.get(self.op.get())
+            return BulkExcelPage(app, default_op=op, path=p)
+        if kind == "receive":
+            w = ReceiveWindow(app)
+            return w.load_excel(p)
+        if kind == "stock":
+            return StockImportWindow(app, p)
+        if kind in ("ready", "testers"):
+            try:
+                lines, bad = (parse_ready_excel if kind == "ready" else parse_tester_excel)(app, p)
+            except Exception as e:
+                return messagebox.showerror(self.title(), "خواندن فایل ممکن نشد:\n%s" % e, parent=self)
+            pg = ReadyPage(app) if kind == "ready" else TesterPage(app)
+            pg.lines.extend(lines)
+            pg.src_files = [p]
+            pg.fill_lines()
+            if bad:
+                messagebox.showwarning(pg.title(), "%d ردیف به لیست آمد (هنوز ثبت نشده). این ردیف‌ها نیامدند:\n%s" % (
+                    len(lines), "\n".join(bad[:20])), parent=pg)
+            else:
+                app.toast("%d ردیف از فایل آمد؛ بررسی کنید و «ثبت» را بزنید" % len(lines))
+            return
+
+    def do_export(self, kind):
+        app = self.app
+        if kind == "reports":
+            return ReportsPage(app)
+        if kind == "exp_stock":
+            return app.export_excel(rows=app.rows)
+        if kind == "exp_all":
+            p = filedialog.asksaveasfilename(parent=self, defaultextension=".xlsx",
+                                             initialfile="پشتیبان-داده-%s.xlsx" % today_j().replace("/", "-"),
+                                             filetypes=[("Excel", "*.xlsx")])
+            if not p:
+                return
+            try:
+                export_all_data(app, p)
+            except Exception as e:
+                return messagebox.showerror(self.title(), "ساخت فایل ممکن نشد:\n%s" % e, parent=self)
+            L.open_path(p)
+
+
 def daily_backup(db):
     """one full copy per day in <data folder>/backups (whichever computer is first), keep the newest N"""
     try:
@@ -10379,9 +12284,21 @@ def selftest():
     ready_ok = abs(db.ready_grams(p) - 60 * db.settings["density"]) < 1e-6 and ready_counts(p) == {"30": 2}
     perms_ok = "prices" not in user_perms({"role": "manager", "perms": None}) and \
         "users" in user_perms({"role": "admin", "perms": None})
-    print("ready", ready_ok, "perms", perms_ok)
+    try:
+        import haal_pdf
+        tmpf = os.path.join(d, "selftest.pdf")
+        haal_pdf.table_pdf(tmpf, haal_pdf.font_paths(L.resource_dir()), "گزارش آزمایشی", ["از 1405/09/01 تا ۱۴۰۵/۰۹/۱۸"],
+                           [dict(label="کد", kind="num", weight=1), dict(label="عطر", kind="text", weight=3)],
+                           [["275", "Dior Sauvage — دیور ساواج"]], ["", "جمع"])
+        pdf_ok = os.path.getsize(tmpf) > 2000
+    except Exception as e:
+        print("pdf error", e)
+        pdf_ok = False
+    code_ok = typed_code("275 — Dior") == "275" and typed_code("۲۷۵") == "275" and \
+        LabelMap([("1275 — a", "1275"), ("275 — b", "275")]).get("275") == "275"
+    print("ready", ready_ok, "perms", perms_ok, "pdf", pdf_ok, "codes", code_ok)
     ok = n > 900 and len(rows) == n and db2.one("SELECT COUNT(*) c FROM perfumes")["c"] == n and chips_ok and \
-        any(m["is_alcohol"] for m in mats) and ready_ok and perms_ok
+        any(m["is_alcohol"] for m in mats) and ready_ok and perms_ok and pdf_ok and code_ok
     print("selftest", "OK" if ok else "FAIL", n, len(rows))
     sys.exit(0 if ok else 1)
 
