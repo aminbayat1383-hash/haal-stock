@@ -27,7 +27,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "3.5"
+VERSION = "3.6"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -375,6 +375,16 @@ def journal_files(folder):
     return sorted(os.path.join(folder, n) for n in names if n.startswith("journal-") and ".jsonl" in n)
 
 
+def rec_key(r):
+    """identity of one saved change. Version 3.6 records carry a random id; for older ones (pc, seq, t) is used,
+    so a Drive conflict copy (same line twice) is still read once, but two different changes that got the same
+    seq number (the program open twice on one computer) are both kept."""
+    rid = r.get("id")
+    if rid:
+        return rid
+    return (r.get("pc"), r.get("seq"), r.get("t"))
+
+
 class SaveError(Exception):
     """a change could not be written to the shared folder (nothing was saved)"""
 
@@ -421,15 +431,19 @@ class DB:
         if not os.path.isdir(self.folder):
             # never replace the data with an empty view just because the folder went away
             raise FolderMissing(self.folder)
+        # the signature is taken BEFORE reading: if Drive changes a file while we read it, the next check sees
+        # a difference and reads again (taking it after could hide a half-read file for good)
+        sig_before = self._signature(True)
         con = sqlite3.connect(":memory:", isolation_level=None)
         con.row_factory = sqlite3.Row
         con.executescript(SCHEMA)
-        recs, seen, bad = [], set(), 0
+        recs, seen, bad, unread = [], set(), 0, 0
         for f in journal_files(self.folder):
             try:
                 with open(f, "r", encoding="utf-8") as fh:
                     lines = fh.read().splitlines()
             except OSError:
+                unread += 1           # locked by Drive at this moment: read again on the next check
                 continue
             for ln in lines:
                 if not ln.strip():
@@ -439,7 +453,7 @@ class DB:
                 except ValueError:
                     bad += 1           # a line still being synced by Drive: picked up on the next reload
                     continue
-                key = (r.get("pc"), r.get("seq"))
+                key = rec_key(r)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -457,9 +471,11 @@ class DB:
                 except sqlite3.DatabaseError:
                     self.errors += 1   # e.g. the same supplier name made on two computers at once
         self.con = con
+        self.recs = recs
         self.records = len(recs)
-        self.partial = bad
-        self.sig = self._signature(True)
+        self.partial = bad + unread
+        # a half-synced or locked file: forget the signature so the next check (≤ 30 s) reads everything again
+        self.sig = sig_before if not self.partial else {}
         self.seen = seen
         self.settings = dict(DEFAULT_SETTINGS)
         self.load_settings()
@@ -481,7 +497,7 @@ class DB:
 
     def _append(self, ops, desc=""):
         self.seq += 1
-        rec = {"pc": self.pc, "seq": self.seq, "t": datetime.datetime.now().timestamp(), "ts": now_iso(),
+        rec = {"id": uuid.uuid4().hex, "pc": self.pc, "seq": self.seq, "t": datetime.datetime.now().timestamp(), "ts": now_iso(),
                "who": computer_name(), "user": self.user, "desc": desc or describe_ops(ops), "ops": ops}
         line = json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n"
         with open(self.own, "a", encoding="utf-8") as f:
@@ -490,6 +506,7 @@ class DB:
             os.fsync(f.fileno())
         self.last_write = datetime.datetime.now()
         self.log.append(_log_entry(rec))
+        self.seen.add(rec_key(rec))
         try:
             self.sig_own = os.path.getsize(self.own)
         except OSError:
@@ -590,6 +607,67 @@ class DB:
                 con.execute("INSERT OR IGNORE INTO tags(id, name, color, multiplier, notes) VALUES(?,?,?,?,?)",
                             (new_id(), name, color, mult, note))
         return len(data)
+
+
+_UPD_PERF = re.compile(r"^\s*UPDATE\s+perfumes\s+SET\s+(.*?)\s+WHERE\s+code\s*=\s*\?\s*$", re.I | re.S)
+_INS_PERF = re.compile(r"^\s*INSERT\s+(?:OR\s+\w+\s+)?INTO\s+perfumes\s*\(([^)]*)\)\s*VALUES\s*\(([^)]*)\)\s*$", re.I | re.S)
+
+
+def _perfume_fields(sql, args):
+    """(code, {column: value}) for the simple perfume INSERT / UPDATE statements of the journal, else None"""
+    m = _UPD_PERF.match(sql)
+    if m:
+        cols = [c.strip() for c in m.group(1).split(",")]
+        if not all(re.fullmatch(r"\w+\s*=\s*\?", c) for c in cols) or len(args) != len(cols) + 1:
+            return None
+        return str(args[-1]), {c.split("=")[0].strip(): v for c, v in zip(cols, args)}
+    m = _INS_PERF.match(sql)
+    if m:
+        cols = [c.strip() for c in m.group(1).split(",")]
+        if m.group(2).count("?") != len(cols) or len(args) != len(cols) or "code" not in cols:
+            return None
+        d = dict(zip(cols, args))
+        return str(d["code"]), d
+    return None
+
+
+def repair_import_names(db):
+    """
+    Up to version 3.5 the «قیمت خرید» and «انبارگردانی» Excel files had «brand + name» in their name column and
+    reading them back renamed the perfume to it (Dior SAVAGE -> «Dior SAVAGE», shown as «Dior Dior SAVAGE»).
+    Puts back the name a perfume had before such an import, unless the name was changed again by hand since.
+    """
+    names, brands, bad = {}, {}, {}
+    for r in getattr(db, "recs", ()):
+        is_import = (r.get("desc") or "").startswith("ورود اکسل موجودی")
+        for op in r.get("ops", []):
+            try:
+                pf = _perfume_fields(op[0], op[1])
+            except Exception:
+                pf = None
+            if not pf:
+                continue
+            code, d = pf
+            if "name" in d:
+                new, old = d["name"] or "", names.get(code)
+                br = (d["brand"] if "brand" in d else brands.get(code)) or ""
+                if is_import and old and br and new == ("%s %s" % (br, old)).strip() and new != old:
+                    bad[code] = (new, bad[code][1] if code in bad else old)
+                elif new != old:
+                    bad.pop(code, None)        # renamed by hand afterwards: keep that
+                names[code] = new
+            if "brand" in d:
+                brands[code] = d["brand"] or ""
+    fix = []
+    for code, (wrong, good) in bad.items():
+        cur = db.one("SELECT name FROM perfumes WHERE code=?", (code,))
+        if cur and (cur["name"] or "") == wrong:
+            fix.append((good, code))
+    if fix:
+        with db.tx("درست کردن اسم %d عطر (اسم عوض‌شده با فایل اکسل قیمت/انبارگردانی)" % len(fix)) as con:
+            for good, code in fix:
+                con.execute("UPDATE perfumes SET name=? WHERE code=?", (good, code))
+    return len(fix)
 
 
 class _Tx:
@@ -1297,6 +1375,190 @@ def bigger_fonts(root, F, step=1):
     return {k: (v[0], v[1] + step) + tuple(v[2:]) for k, v in F.items()}
 
 
+# --------------------------------------------------------------------------- look (version 3.6)
+ZEBRA = "#FBF7F2"            # every second table row
+SELECT_BG = "#F2DFC9"        # selected table row
+
+
+def _chevron_png(w, h, color, lw):
+    import io
+    from PIL import Image, ImageDraw
+    k = 4
+    im = Image.new("RGBA", (w * k, h * k), (0, 0, 0, 0))
+    cx, cy, a = w * k / 2, h * k / 2, w * k * 0.22
+    ImageDraw.Draw(im).line([(cx - a, cy - a / 2), (cx, cy + a / 2), (cx + a, cy - a / 2)], fill=color,
+                            width=max(1, int(lw * k)), joint="curve")
+    im = im.resize((w, h), Image.LANCZOS)
+    b = io.BytesIO()
+    im.save(b, "PNG")
+    return b.getvalue()
+
+
+def _round_png(w, h, r, fill, border, bw=1.0):
+    """PNG bytes of a rounded rectangle (drawn 4× larger and scaled down: smooth corners)"""
+    import io
+    from PIL import Image, ImageDraw
+    k = 4
+    im = Image.new("RGBA", (w * k, h * k), (0, 0, 0, 0))
+    ImageDraw.Draw(im).rounded_rectangle((0, 0, w * k - 1, h * k - 1), r * k, fill=fill, outline=border,
+                                         width=max(1, int(round(bw * k))))
+    im = im.resize((w, h), Image.LANCZOS)
+    b = io.BytesIO()
+    im.save(b, "PNG")
+    return b.getvalue()
+
+
+class ZebraTree(ttk.Treeview):
+    """Treeview with soft alternating rows (only rows without their own background colour)"""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._bg_tags = set()
+        try:
+            super().tag_configure("_z", background=ZEBRA)
+        except tk.TclError:
+            pass
+
+    def tag_configure(self, tagname, option=None, **kw):
+        if kw.get("background"):
+            self._bg_tags.add(tagname)
+        return super().tag_configure(tagname, option, **kw)
+
+    def insert(self, parent, index, iid=None, **kw):
+        if parent == "" and index == "end":
+            try:
+                n = len(self.get_children(""))
+            except tk.TclError:
+                n = 0
+            tags = kw.get("tags", ())
+            tags = (tags,) if isinstance(tags, str) else tuple(tags or ())
+            if n % 2 and not (set(tags) & self._bg_tags):
+                kw["tags"] = tags + ("_z",)
+        return super().insert(parent, index, iid=iid, **kw)
+
+
+def modern_theme(app, F):
+    """version 3.6 look: rounded buttons and inputs, calmer tables. Falls back silently to the old look."""
+    st = ttk.Style(app)
+    W, C = P["white"], P["copper"]
+    # framed boxes keep their soft border when they get the keyboard focus (was a black frame)
+    for cls in ("Frame", "Canvas", "Label"):
+        app.option_add("*%s.highlightColor" % cls, P["beige"])
+    st.map("Treeview", background=[("selected", SELECT_BG)], foreground=[("selected", P["brown"])])
+    st.configure("Treeview.Heading", background="#F4E9DD", foreground=P["brown"], padding=(8, 8), borderwidth=0,
+                 relief="flat", lightcolor="#F4E9DD", darkcolor="#EADBCB")
+    st.map("Treeview.Heading", background=[("active", "#EEDDCB")])
+    st.configure("TNotebook.Tab", padding=(20, 9))
+    st.configure("Muted.TLabel", foreground=P["muted"])
+    ttk.Treeview = ZebraTree
+    try:
+        scale = max(1.0, app.winfo_fpixels("1i") / 96.0)
+    except tk.TclError:
+        scale = 1.0
+    r = int(round(7 * scale))
+    sz = 4 * r
+    imgs = app._theme_imgs = {}
+
+    def img(name, fill, border, bw=1.0):
+        imgs[name] = tk.PhotoImage(master=app, data=_round_png(sz, sz, r, fill, border, bw * scale))
+        return imgs[name]
+
+    try:
+        b = r + 2
+        st.element_create("HS.Button.border", "image", img("b", W, "#E2D3C3"),
+                          ("disabled", img("b_d", "#FBF8F5", "#EEE6DD")),
+                          ("pressed", img("b_p", P["cream"], P["copper_soft"])),
+                          ("active", img("b_a", "#FCF6EF", P["copper_soft"])),
+                          border=b, padding=3, sticky="nsew")
+        st.element_create("HS.Accent.border", "image", img("a", C, C),
+                          ("disabled", img("a_d", P["copper_soft"], P["copper_soft"])),
+                          ("pressed", img("a_p", P["copper_dark"], P["copper_dark"])),
+                          ("active", img("a_a", P["copper_hover"], P["copper_hover"])),
+                          border=b, padding=3, sticky="nsew")
+        st.element_create("HS.Field.border", "image", img("f", W, "#E2D3C3"),
+                          ("disabled", img("f_d", "#FAF6F1", "#EEE6DD")),
+                          ("focus", img("f_f", W, C, 1.6)),
+                          ("readonly", "active", img("f_a", "#FDFAF6", P["copper_soft"])),
+                          border=b, padding=3, sticky="nsew")
+        # slim scrollbars with a round thumb and no arrow buttons
+        tw = int(round(10 * scale))
+        th = tw * 3
+        imgs["th"] = tk.PhotoImage(master=app, data=_round_png(tw, th, tw // 2 - 1, "#DCC9B5", "#DCC9B5"))
+        imgs["th_a"] = tk.PhotoImage(master=app, data=_round_png(tw, th, tw // 2 - 1, P["copper_soft"], P["copper_soft"]))
+        imgs["tw"] = tk.PhotoImage(master=app, data=_round_png(th, tw, tw // 2 - 1, "#DCC9B5", "#DCC9B5"))
+        imgs["tw_a"] = tk.PhotoImage(master=app, data=_round_png(th, tw, tw // 2 - 1, P["copper_soft"], P["copper_soft"]))
+        st.element_create("HS.vthumb", "image", imgs["th"], ("active", imgs["th_a"]), ("pressed", imgs["th_a"]),
+                          border=(0, tw // 2, 0, tw // 2), sticky="ns", padding=0)
+        st.element_create("HS.hthumb", "image", imgs["tw"], ("active", imgs["tw_a"]), ("pressed", imgs["tw_a"]),
+                          border=(tw // 2, 0, tw // 2, 0), sticky="ew", padding=0)
+        st.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [
+            ("HS.vthumb", {"expand": 1, "sticky": "ns"})]})])
+        st.layout("Horizontal.TScrollbar", [("Horizontal.Scrollbar.trough", {"sticky": "ew", "children": [
+            ("HS.hthumb", {"expand": 1, "sticky": "ew"})]})])
+        for o in ("Vertical", "Horizontal"):
+            st.configure("%s.TScrollbar" % o, troughcolor=W, background=W, bordercolor=W, lightcolor=W, darkcolor=W,
+                         width=tw + 6, arrowsize=0, gripcount=0)
+            st.map("%s.TScrollbar" % o, background=[])
+        aw = int(round(22 * scale))
+        imgs["chev"] = tk.PhotoImage(master=app, data=_chevron_png(aw, aw, C, 1.7 * scale))
+        imgs["chev_d"] = tk.PhotoImage(master=app, data=_chevron_png(aw, aw, P["beige"], 1.7 * scale))
+        st.element_create("HS.Combo.arrow", "image", imgs["chev"], ("disabled", imgs["chev_d"]), sticky="", padding=0)
+        inner = [("Button.padding", {"sticky": "nsew", "children": [("Button.label", {"sticky": "nsew"})]})]
+        st.layout("TButton", [("HS.Button.border", {"sticky": "nsew", "children": inner})])
+        st.layout("Accent.TButton", [("HS.Accent.border", {"sticky": "nsew", "children": inner})])
+        st.layout("TEntry", [("HS.Field.border", {"sticky": "nsew", "children": [
+            ("Entry.padding", {"sticky": "nsew", "children": [("Entry.textarea", {"sticky": "nsew"})]})]})])
+        st.layout("TCombobox", [("HS.Field.border", {"sticky": "nsew", "children": [
+            ("HS.Combo.arrow", {"side": "right", "sticky": "ns"}),
+            ("Combobox.padding", {"sticky": "nsew", "children": [("Combobox.textarea", {"sticky": "nsew"})]})]})])
+        # the corner colour comes from «background»: no state may paint it (hover/press colours are in the images)
+        for sty in ("TButton", "Accent.TButton", "TEntry", "TCombobox"):
+            st.map(sty, background=[], lightcolor=[], darkcolor=[], bordercolor=[])
+            st.configure(sty, background=W)
+        st.map("TCombobox", fieldbackground=[("readonly", W)], selectbackground=[("readonly", "focus", P["cream"]), ("readonly", W)],
+               selectforeground=[("readonly", P["brown"])])
+        st.configure("TButton", padding=(14, 6), relief="flat", borderwidth=0)
+        st.configure("Small.TButton", padding=(10, 3))
+        st.configure("Accent.TButton", padding=(18, 6))
+        st.configure("Big.Accent.TButton", padding=(36, 11))
+        st.configure("TEntry", padding=(8, 4))
+        st.configure("TCombobox", padding=(8, 4))
+    except tk.TclError:
+        return            # old look stays
+    # the round corners must show the colour of whatever the widget sits on
+    made = {}
+
+    def parent_bg(w):
+        par = w.master
+        try:
+            return par.cget("background") if not isinstance(par, ttk.Widget) else \
+                (st.lookup(par.cget("style") or par.winfo_class(), "background") or W)
+        except tk.TclError:
+            return W
+
+    def on_map(e):
+        w = e.widget
+        if getattr(w, "_hs_bg", None) is not None or not isinstance(w, ttk.Widget):
+            return
+        try:
+            base = w.cget("style") or w.winfo_class()
+            bg = parent_bg(w)
+            if not bg or not str(bg).startswith("#"):
+                bg = app.winfo_rgb(bg) and "#%02x%02x%02x" % tuple(v // 256 for v in app.winfo_rgb(bg))
+            w._hs_bg = bg
+            name = "c%s.%s" % (bg.lstrip("#").upper(), base)
+            if name not in made:
+                st.configure(name, background=bg)
+                st.map(name, background=[])
+                made[name] = True
+            w.configure(style=name)
+        except (tk.TclError, AttributeError, TypeError):
+            pass
+
+    for cls in ("TButton", "TEntry", "TCombobox"):
+        app.bind_class(cls, "<Map>", on_map, add="+")
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -1304,7 +1566,8 @@ class App(tk.Tk):
         self.local = load_local()
         self.F = bigger_fonts(self, L.setup_fonts(self), self.local.get("font_step", 1))
         L.apply_theme(self, self.F)
-        ttk.Style(self).configure("Treeview", rowheight=30 + 3 * int(self.local.get("font_step", 1)))
+        modern_theme(self, self.F)
+        ttk.Style(self).configure("Treeview", rowheight=32 + 3 * int(self.local.get("font_step", 1)))
         try:
             self.tk.call("tk", "scaling", self.winfo_fpixels("1i") / 72.0)
         except tk.TclError:
@@ -1369,6 +1632,10 @@ class App(tk.Tk):
         n = db.seed_from_labels()
         db.seed_auto_tags()
         db.seed_materials()
+        try:
+            repair_import_names(db)
+        except Exception:
+            pass
         daily_backup(db)
         if in_google_drive(folder) or not local_default:
             try:
@@ -1568,11 +1835,15 @@ class App(tk.Tk):
         tb.pack(side="right")
         tk.Label(tb, text="کنترل موجودی", font=self.F["title"], fg=P["brown"], bg=W).pack(anchor="e")
         sf = tk.Frame(tb, bg=W)
-        sf.pack(anchor="e")
-        self.sync_dot = tk.Label(sf, text="●", font=(self.F["base"][0], 13), fg=P["muted"], bg=W, cursor="hand2")
-        self.sync_dot.pack(side="right")
-        self.sync_lbl = tk.Label(sf, text="", font=self.F["small"], fg=P["muted"], bg=W, cursor="hand2")
-        self.sync_lbl.pack(side="right", padx=(4, 10))
+        sf.pack(anchor="e", pady=(4, 0))
+        PB = P["cream2"]
+        pill = tk.Frame(sf, bg=PB, highlightbackground="#EFE3D6", highlightthickness=1, cursor="hand2")
+        pill.pack(side="right", padx=(0, 8))
+        self.sync_dot = tk.Label(pill, text="●", font=(self.F["base"][0], 12), fg=P["muted"], bg=PB, cursor="hand2")
+        self.sync_dot.pack(side="right", padx=(0, 8))
+        self.sync_lbl = tk.Label(pill, text="", font=self.F["small"], fg=P["muted"], bg=PB, cursor="hand2", pady=3)
+        self.sync_lbl.pack(side="right", padx=(10, 4))
+        pill.bind("<Button-1>", lambda e: SyncWindow(self))
         for w in (self.sync_dot, self.sync_lbl):
             w.bind("<Button-1>", lambda e: SyncWindow(self))
         ttk.Button(sf, text="⟳ همگام‌سازی", style="Small.TButton", command=self.sync_now).pack(side="right")
@@ -1592,13 +1863,14 @@ class App(tk.Tk):
         # ---- body: sidebar (right) + content
         body = tk.Frame(self, bg=P["app"])
         body.pack(fill="both", expand=True)
-        sc = tk.Canvas(body, bg=SIDEBAR_BG, width=200, highlightthickness=0, bd=0)
+        SW = SIDEBAR_W
+        sc = tk.Canvas(body, bg=SIDEBAR_BG, width=SW, highlightthickness=0, bd=0)
         sc.pack(side="right", fill="y")
         self.side = tk.Frame(sc, bg=SIDEBAR_BG)
-        win = sc.create_window(0, 0, window=self.side, anchor="nw", width=200)
-        self.side.bind("<Configure>", lambda e: sc.configure(scrollregion=(0, 0, 200, max(e.height, sc.winfo_height()))))
+        win = sc.create_window(0, 0, window=self.side, anchor="nw", width=SW)
+        self.side.bind("<Configure>", lambda e: sc.configure(scrollregion=(0, 0, SW, max(e.height, sc.winfo_height()))))
         sc.bind("<Configure>", lambda e: (sc.itemconfigure(win, height=max(self.side.winfo_reqheight(), e.height)),
-                                          sc.configure(scrollregion=(0, 0, 200, max(self.side.winfo_reqheight(), e.height)))))
+                                          sc.configure(scrollregion=(0, 0, SW, max(self.side.winfo_reqheight(), e.height)))))
 
         def wheel(e):
             if self.side.winfo_reqheight() > sc.winfo_height():
@@ -1659,7 +1931,7 @@ class App(tk.Tk):
             w.destroy()
         self.nav_items = {}
         F = self.F
-        tk.Frame(self.side, bg=SIDEBAR_BG, height=8).pack(fill="x")
+        tk.Frame(self.side, bg=SIDEBAR_BG, height=10).pack(fill="x")
         group = None
         simple = self.local.get("simple_mode")
         for grp, label, key, perm in self.NAV:
@@ -1668,21 +1940,37 @@ class App(tk.Tk):
             if simple and key not in SIMPLE_KEYS:
                 continue
             if grp and grp != group:
-                tk.Label(self.side, text=grp, bg=SIDEBAR_BG, fg="#BFA996", font=F["small"], anchor="e").pack(
-                    fill="x", padx=16, pady=(6, 0))
+                gl = tk.Label(self.side, text=grp, bg=SIDEBAR_BG, fg=SIDEBAR_GROUP, font=F["small"], anchor="e")
+                gl.pack(fill="x", padx=20, pady=(12, 2))
+                for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    gl.bind(ev, self._side_wheel)
             group = grp
-            it = tk.Label(self.side, text=label, bg=SIDEBAR_BG, fg="white", font=F["base"], anchor="e",
-                          padx=16, pady=3, cursor="hand2")
-            it.pack(fill="x")
-            it.bind("<Button-1>", lambda e, k=key: self.nav(k))
-            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-                it.bind(ev, self._side_wheel)
-            it.bind("<Enter>", lambda e, w=it, k=key: w.configure(bg=SIDEBAR_HOVER) if k != self.current_key else None)
-            it.bind("<Leave>", lambda e, w=it, k=key: w.configure(bg=SIDEBAR_SEL if k == self.current_key else SIDEBAR_BG))
+            row = tk.Frame(self.side, bg=SIDEBAR_BG, cursor="hand2")
+            row.pack(fill="x", padx=(8, 0), pady=1)
+            bar = tk.Frame(row, bg=SIDEBAR_BG, width=4)
+            bar.pack(side="right", fill="y")
+            it = tk.Label(row, text=label, bg=SIDEBAR_BG, fg=SIDEBAR_TEXT, font=F["base"], anchor="e",
+                          padx=14, pady=5, cursor="hand2")
+            it.pack(side="right", fill="x", expand=True)
+            it._row, it._bar = row, bar
+
+            def paint(w, k, hover=False):
+                sel = k == self.current_key
+                bg = SIDEBAR_SEL if sel else (SIDEBAR_HOVER if hover else SIDEBAR_BG)
+                for x in (w, w._row):
+                    x.configure(bg=bg)
+                w._bar.configure(bg=P["copper"] if sel else bg)
+            it._paint = paint
+            for x in (row, it):
+                x.bind("<Button-1>", lambda e, k=key: self.nav(k))
+                for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    x.bind(ev, self._side_wheel)
+                x.bind("<Enter>", lambda e, w=it, k=key: w._paint(w, k, True))
+                x.bind("<Leave>", lambda e, w=it, k=key: w._paint(w, k, False))
             self.nav_items[key] = it
         if not (self.user is not None and set(user_perms(self.user)) <= set(dict((k, p) for k, _, p in ROLES)["staff"]) | {"view_stock"}):
             sm = tk.Label(self.side, text=("» حالت کامل (همه‌ی بخش‌ها)" if simple else "» حالت ساده (فقط کارهای روزانه)"),
-                          bg=SIDEBAR_BG, fg="#BFA996", font=F["small"], cursor="hand2", anchor="e")
+                          bg=SIDEBAR_BG, fg=SIDEBAR_GROUP, font=F["small"], cursor="hand2", anchor="e")
             sm.pack(side="bottom", fill="x", padx=16, pady=(0, 10))
             sm.bind("<Button-1>", lambda e: self.toggle_simple())
         self.badge = tk.Label(self.side, text="", bg=SIDEBAR_BG, fg="#F2B880", font=F["small"])
@@ -1708,7 +1996,8 @@ class App(tk.Tk):
     def mark_nav(self):
         for k, w in getattr(self, "nav_items", {}).items():
             sel = k == self.current_key
-            w.configure(bg=SIDEBAR_SEL if sel else SIDEBAR_BG, font=self.F["head"] if sel else self.F["base"])
+            w.configure(font=self.F["bold"] if sel else self.F["base"], fg="white" if sel else SIDEBAR_TEXT)
+            w._paint(w, k)
 
     OPENERS = {
         "sales": lambda app: SalesStartPage(app), "manual": lambda app: ManualSaleWindow(app),
@@ -2016,9 +2305,12 @@ class App(tk.Tk):
 
 
 # =========================================================================== v3 UI: pages, sections, side panel
-SIDEBAR_BG = "#3A2A1F"
-SIDEBAR_HOVER = "#4E3A2C"
-SIDEBAR_SEL = "#B87333"
+SIDEBAR_BG = "#33251B"
+SIDEBAR_HOVER = "#41311F"
+SIDEBAR_SEL = "#4A3626"       # selected item (with a copper bar on its edge)
+SIDEBAR_GROUP = "#A08670"
+SIDEBAR_TEXT = "#EFE4D8"
+SIDEBAR_W = 216
 PAGE_KEYS = {"SalesStartPage": "sales", "SalesImportWindow": "sales", "ManualSaleWindow": "manual",
              "EdgeEntryWindow": "edge", "EdgePlanWindow": "edge", "ReceiveWindow": "receive", "OrderPlanner": "planner",
              "OrdersWindow": "orders", "CountWindow": "count", "MaterialsWindow": "materials",
@@ -6553,11 +6845,15 @@ def fix_duplicates(app):
 
 # --------------------------------------------------------------------------- stock Excel import
 class StockImportWindow(tk.Toplevel):
-    def __init__(self, app, path):
+    # in these files the name column is only there to read (brand + name); it must never rename a perfume
+    NAME_READ_ONLY = ("prices", "count")
+
+    def __init__(self, app, path, kind="stock"):
         super().__init__(app)
         self.app = app
         self.db = app.db
         self.path = path
+        self.kind = kind
         self.title("ورود اکسل موجودی")
         self.configure(bg=P["app"])
         self.transient(app)
@@ -6662,6 +6958,10 @@ class StockImportWindow(tk.Toplevel):
             pr = num(get("price")) if get("price") not in (None, "") else None
             it["price"] = pr if pr and pr != last_price.get(code) and self.app.can("prices") else None
             it["brand"], it["sup"], it["tags"], it["notes"] = txt("brand"), txt("sup"), txt("tags"), txt("notes")
+            if p is not None and self.kind in self.NAME_READ_ONLY:
+                it["name"], it["brand"] = p["name"] or "", None
+            it["set_name"] = bool(p is not None and it["name"] and it["name"] != (p["name"] or ""))
+            it["set_brand"] = bool(p is not None and it["brand"] and it["brand"] != (p["brand"] or ""))
             if it["sup"] and (not p or sups.get(p["supplier_id"]) != it["sup"]):
                 it["other"].append("ساپلایر: " + it["sup"])
             if it["tags"]:
@@ -6697,8 +6997,11 @@ class StockImportWindow(tk.Toplevel):
                     it["other"].append("آماده %s: %d → %d" % (SIZE_NAME[k_], cur_n, int(n_)))
             if it["new"]:
                 it["other"].insert(0, "عطر جدید")
-            if it["new"] or it["d_oil"] or it["d_edged"] or it["price"] is not None or it["other"] or \
-                    (it["name"] and p and it["name"] != (p["name"] or "")) or (it["brand"] and p and it["brand"] != (p["brand"] or "")):
+            if it["set_name"]:
+                it["other"].append("اسم: " + it["name"])
+            if it["set_brand"]:
+                it["other"].append("برند: " + it["brand"])
+            if it["new"] or it["d_oil"] or it["d_edged"] or it["price"] is not None or it["other"]:
                 items.append(it)
         return items, warn
 
@@ -6715,9 +7018,9 @@ class StockImportWindow(tk.Toplevel):
                 if it["new"]:
                     con.execute("INSERT INTO perfumes(code, name, brand) VALUES(?,?,?)", (code, it["name"], it["brand"] or ""))
                 else:
-                    if it["name"]:
+                    if it["set_name"]:
                         con.execute("UPDATE perfumes SET name=? WHERE code=?", (it["name"], code))
-                    if it["brand"]:
+                    if it["set_brand"]:
                         con.execute("UPDATE perfumes SET brand=? WHERE code=?", (it["brand"], code))
                 sid = None
                 if it["sup"]:
@@ -9211,7 +9514,7 @@ def read_transfer(db, path):
             m = re.search(r"(?:INTO|UPDATE|FROM)\s+(\w+)", sql, re.I)
             if not _SQL_OK.match(sql) or not m or m.group(1) not in tables:
                 raise ValueError("فایل دستور ناشناخته دارد و اعمال نمی‌شود.")
-        if (r["pc"], r["seq"]) in db.seen:
+        if rec_key(r) in db.seen:
             known += 1
         else:
             new.append(r)
@@ -12145,7 +12448,7 @@ class DataCenterPage(Page):
             w = ReceiveWindow(app)
             return w.load_excel(p)
         if kind == "stock":
-            return StockImportWindow(app, p)
+            return StockImportWindow(app, p, self.key)
         if kind in ("ready", "testers"):
             try:
                 lines, bad = (parse_ready_excel if kind == "ready" else parse_tester_excel)(app, p)
@@ -12236,8 +12539,38 @@ def main():
     L.load_private_fonts()
     if IS_MAC:
         load_mac_fonts()
+    if not single_instance():
+        r = tk.Tk()
+        r.withdraw()
+        messagebox.showinfo(APP_TITLE, "برنامه‌ی کنترل موجودی همین الان روی این کامپیوتر باز است.\n\n"
+                                       "همان پنجره را از نوار پایین صفحه باز کنید. (اگر برنامه دو بار باز باشد، "
+                                       "تغییرات یکی از آن‌ها ممکن است به کامپیوترهای دیگر نرسد.)")
+        r.destroy()
+        sys.exit(0)
     app = App()
     app.mainloop()
+
+
+_INSTANCE = {}
+
+
+def single_instance(port=47391):
+    """True if this is the only copy of the program running on this computer (a local port works as the lock;
+    it is freed automatically when the program closes or crashes)"""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if L.IS_WIN and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        s.bind(("127.0.0.1", port))
+        s.listen(1)
+    except OSError:
+        s.close()
+        return False
+    except Exception:
+        return True          # never block the program because of an unexpected network setup
+    _INSTANCE["sock"] = s
+    return True
 
 
 def load_mac_fonts():
@@ -12296,9 +12629,17 @@ def selftest():
         pdf_ok = False
     code_ok = typed_code("275 — Dior") == "275" and typed_code("۲۷۵") == "275" and \
         LabelMap([("1275 — a", "1275"), ("275 — b", "275")]).get("275") == "275"
-    print("ready", ready_ok, "perms", perms_ok, "pdf", pdf_ok, "codes", code_ok)
+    # two copies of the program on one computer (same seq twice): both changes must survive the reload
+    d3 = tempfile.mkdtemp()
+    x1, x2 = DB(d3, "pcx"), DB(d3, "pcx")
+    with x1.tx("a") as con:
+        con.execute("INSERT INTO settings(key, value) VALUES('a', '1')")
+    with x2.tx("b") as con:
+        con.execute("INSERT INTO settings(key, value) VALUES('b', '1')")
+    sync_ok = DB(d3, "pcy").one("SELECT COUNT(*) c FROM settings WHERE key IN ('a','b')")["c"] == 2
+    print("ready", ready_ok, "perms", perms_ok, "pdf", pdf_ok, "codes", code_ok, "sync", sync_ok)
     ok = n > 900 and len(rows) == n and db2.one("SELECT COUNT(*) c FROM perfumes")["c"] == n and chips_ok and \
-        any(m["is_alcohol"] for m in mats) and ready_ok and perms_ok and pdf_ok and code_ok
+        any(m["is_alcohol"] for m in mats) and ready_ok and perms_ok and pdf_ok and code_ok and sync_ok
     print("selftest", "OK" if ok else "FAIL", n, len(rows))
     sys.exit(0 if ok else 1)
 
