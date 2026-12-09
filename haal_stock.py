@@ -27,7 +27,7 @@ import haal_labels as L          # shared look & feel + the site order-PDF parse
 
 APP_NAME = "HaalStock"
 APP_TITLE = "کنترل موجودی عطر حال"
-VERSION = "3.4.1"
+VERSION = "3.4.2"
 P = L.P
 _DIGITS = L._DIGITS
 
@@ -858,6 +858,47 @@ def _sale_type(typ):
     return 0
 
 
+NON_PERFUME = re.compile(r"دیفیوزر|خوشبو\s*کننده|ریفیل|عطر\s*خودرو|بسته\s*تستر|کیف\s*پول|جعبه|ساک|کارت\s*هدیه|"
+                         r"wallet|topup|diffuser|refill", re.I)
+
+
+def _norm_en(t):
+    t = (t or "").lower()
+    t = re.sub(r"body\s*splash|body\s*cologne|eau de parfum|eau de toilette|parfum|edp|edt", " ", t)
+    return re.sub(r"[^a-z0-9]+", "", t)
+
+
+def match_by_name(name, perfumes):
+    """the perfume whose (brand +) name appears in the English part of a sales item name; None if unsure"""
+    parts = re.findall(r"[A-Za-z][A-Za-z0-9'’&.\- ]{2,}", name or "")
+    en = _norm_en(" ".join(parts))
+    en_tail = re.sub(r"(10|30|50|100)$", "", en)
+    if len(en) < 4:
+        return None
+    best, score, tie = None, 0, False
+    for p in perfumes:
+        n = _norm_en(p.get("name"))
+        if len(n) < 3:
+            continue
+        b = _norm_en(p.get("brand"))
+        sc = 0
+        if b and (b + n) in en:
+            sc = 100 + len(n)
+        elif n in en or n == en_tail:
+            sc = len(n) + (20 if b and b[:5] in en else 0)
+        if sc > score:
+            best, score, tie = p, sc, False
+        elif sc and sc == score and p is not best:
+            tie = True
+    if not best or tie or score < 5:
+        return None
+    return best
+
+
+def name_key(name):
+    return re.sub(r"\s+", " ", (name or "").replace("\u200c", " ")).strip().lower()
+
+
 def parse_shop_sales(path):
     """Shop (حضوری) export: rows with type, invoice number, code like '541-50', quantity, Jalali date."""
     rows = read_table(path)
@@ -878,21 +919,35 @@ def parse_shop_sales(path):
         typ = str(g(c_type) or "").strip() if c_type is not None else "فروش"
         state = str(g(c_state) or "").strip()
         qty = num(g(c_qty), None) if c_qty is not None else 1.0
-        code, vol = raw, None
-        m = re.match(r"^\s*([0-9۰-۹A-Za-z]+)\s*[-_/]\s*([0-9۰-۹]+)\s*$", raw)
-        if m:
-            code, vol = clean_code(m.group(1)), int(m.group(2).translate(_DIGITS))
+        code, vol, body_pref = raw, None, None
+        name = str(g(c_name) or "")
+        rawd = raw.translate(_DIGITS)
+        mb = re.match(r"^\s*(BS|B)\s*[-_]?\s*([0-9]+)\s*$", rawd, re.I)
+        m = re.match(r"^\s*([0-9A-Za-z]+)\s*[-_/]\s*([0-9]+)\s*$", rawd)
+        if mb:
+            # «B491» = big body cologne (150), «BS397» = small body cologne (80)
+            code, body_pref = clean_code(mb.group(2)), True
+            vol = 80 if mb.group(1).upper() == "BS" else 150
+        elif m:
+            code, vol = clean_code(m.group(1)), int(m.group(2))
+        elif re.search(r"[\u0600-\u06FF]", rawd) and not re.fullmatch(r"[0-9\s]+", rawd):
+            code = ""           # a text placeholder (e.g. «هزینه ارسال …46») — find the perfume by its name
         else:
             code = clean_code(raw)
-        name = str(g(c_name) or "")
         name_vol = None
-        mv = re.search(r"([0-9۰-۹]+)\s*(?:میلی|میل|ml)", name.translate(_DIGITS), re.I)
+        mv = re.search(r"([0-9]+)\s*(?:میلی|میل|ml)", name.translate(_DIGITS), re.I)
         if mv:
             name_vol = int(mv.group(1))
+        elif not code:
+            mt = re.search(r"[A-Za-z]\s*(10|30|50|100)\s*$", name.translate(_DIGITS))
+            if mt:
+                name_vol = int(mt.group(1))
         if vol is None:
             vol = name_vol
-        body = "بادی" in name or "body" in name.lower() or "اسپلش" in name
+        body = body_pref or "بادی" in name or "body" in name.lower() or "اسپلش" in name
         sign = _sale_type(typ)
+        if NON_PERFUME.search(name):
+            sign, typ = 0, "کالای غیر عطر"
         if state and any(w in state for w in ("لغو", "ابطال", "باطل", "حذف")):
             sign = 0
         date_iso = parse_jdate(str(g(c_date) or "")) if c_date is not None else None
@@ -5555,6 +5610,7 @@ class SalesImportWindow(Page):
         self.transient(app)
         self.files, problems = [], []
         self.code_map = _json_setting(self.db, "code_map", {})
+        self.name_map = _json_setting(self.db, "name_map", {})
         self.ignore_codes = set(_json_setting(self.db, "ignore_codes", []))
         self.existing = existing_sale_keys(self.db)
         self.perf = {r["code"]: r for r in app.rows}
@@ -5630,8 +5686,19 @@ class SalesImportWindow(Page):
             raw = r["raw"]
             r["code"] = r.get("code_override") or self.code_map.get(raw, self.code_map.get(r["orig_code"], r["orig_code"]))
             pr = self.perf.get(r["code"])
-            r["perfume"] = pr
             r["warn"] = []
+            if not pr and r["sign"] != 0 and not r.get("code_override"):
+                nk = name_key(r.get("name"))
+                c2 = self.name_map.get(nk) if nk else None
+                if c2 and c2 in self.perf:
+                    r["code"], pr = c2, self.perf[c2]
+                else:
+                    pm = match_by_name(r.get("name"), self.perf.values())
+                    if pm:
+                        r["code"], pr = pm["code"], pm
+                        r["warn"].append("با اسم کالا به «%s» (کد %s) وصل شد — اگر اشتباه است دوبار کلیک کنید"
+                                         % (pm["name"], pm["code"]))
+            r["perfume"] = pr
             r.pop("grams", None)
             cat = "ok"
             if raw in self.ignore_codes or r["code"] in self.ignore_codes:
@@ -5927,9 +5994,14 @@ class SalesImportWindow(Page):
         self.db.save_settings({"ignore_codes": json.dumps(sorted(self.ignore_codes), ensure_ascii=False)})
         self.classify()
 
-    def learn_map(self, raw, code):
-        self.code_map[raw] = code
-        self.db.save_settings({"code_map": json.dumps(self.code_map, ensure_ascii=False)})
+    def learn_map(self, raw, code, name=None):
+        if raw and re.fullmatch(r"[0-9A-Za-z\-_/ ]+", raw.translate(_DIGITS)):
+            self.code_map[raw] = code
+        nk = name_key(name)
+        if nk:
+            self.name_map[nk] = code
+        self.db.save_settings({"code_map": json.dumps(self.code_map, ensure_ascii=False),
+                               "name_map": json.dumps(self.name_map, ensure_ascii=False)})
 
     def material_use(self, rows=None):
         mats = [mm for mm in material_rows(self.db) if mm["active"]]
@@ -6038,7 +6110,7 @@ class RowFixDialog(Dialog):
         self.row("حجم:", ttk.Combobox(self.body, textvariable=self.vol, width=14, justify="right",
                                        values=["۱۰ میل", "۳۰ میل", "۵۰ میل", "۱۰۰ میل", "بادی 80", "بادی 150"]))
         self.learn = tk.BooleanVar(value=True)
-        ttk.Checkbutton(self.body, text="یاد بگیر: کد «%s» از این به بعد همیشه همین عطر باشد" % r["raw"],
+        ttk.Checkbutton(self.body, text="یاد بگیر: این کالا از این به بعد همیشه همین عطر باشد",
                         variable=self.learn).grid(row=self.r, column=0, columnspan=2, sticky="e")
         self.r += 1
         bb = self.buttons("اعمال", self.ok)
@@ -6063,7 +6135,7 @@ class RowFixDialog(Dialog):
         r = self.rw
         if code != r["orig_code"]:
             if self.learn.get():
-                self.win.learn_map(r["raw"], code)
+                self.win.learn_map(r["raw"], code, r.get("name"))
                 r.pop("code_override", None)
             else:
                 r["code_override"] = code

@@ -3483,12 +3483,76 @@ class RenameDialog(tk.Toplevel):
 # --------------------------------------------------------------------------- batch printing from the site's order PDF
 def parse_order_pdf(path):
     """Read the site's order export. Returns (items, barcode_count). Each item:
-    code, qty, volume, body, english, text (product line)."""
-    import unicodedata
+    code, qty, volume, body, english, text (product line).
+    Rows are read from pypdf's layout text (one table row after another, Persian digits allowed);
+    the older plain-text reading is the fallback."""
     from pypdf import PdfReader
     reader = PdfReader(path)
+    items = _layout_items(reader)
+    n = sum(1 for _ in _barcodes(reader))
+    if items and len(items) >= n:
+        return items, n
+    old, n2 = _plain_items(reader)
+    return (items if len(items) >= len(old) else old), max(n, n2)
+
+
+def _barcodes(reader):
+    import unicodedata
+    for pg in reader.pages:
+        t = unicodedata.normalize("NFKC", pg.extract_text() or "")
+        for _ in re.finditer("بارکد", t):
+            yield 1
+
+
+def _layout_items(reader):
+    import unicodedata
+    out = []
+    for pg in reader.pages:
+        try:
+            t = pg.extract_text(extraction_mode="layout") or ""
+        except Exception:
+            continue
+        t = unicodedata.normalize("NFKC", t).replace("\u200c", " ").translate(_DIGITS)
+        chunk = []
+        for line in t.splitlines():
+            m = re.search(r"([0-9]+)\s*:\s*(?:دکراب|بارکد)|(?:بارکد|دکراب)\s*:\s*([0-9]+)", line)
+            if not m:
+                if line.strip():
+                    chunk.append(line)
+                continue
+            code = m.group(1) or m.group(2)
+            rest = line[:m.start()] + " " + line[m.end():]
+            if rest.strip():
+                chunk.append(rest)
+            body_txt = "\n".join(chunk)
+            chunk = []
+            # the quantity is the first number on the row's first line (left column)
+            qty = 1
+            for l in body_txt.splitlines():
+                mq = re.match(r"\s*([0-9]+)\s{2,}\S", l)
+                if mq:
+                    qty = int(mq.group(1))
+                    break
+            v = (re.search(r"-\s*([0-9]+)\s*-\s*ml\b", body_txt, re.I) or
+                 re.search(r"body[\s-]*(?:splash|cologne)[\s-]*([0-9]+)", body_txt, re.I) or
+                 re.search(r"(?<![0-9])([0-9]{2,3})\s*ml\b", body_txt, re.I) or
+                 re.search(r"\bml\s*([0-9]{2,3})(?![0-9])", body_txt, re.I))
+            body = bool(re.search(r"body|splash|بادی|یداب|کلون|نولک", body_txt, re.I))
+            eng = re.search(r"\|\s*([^|\n]*?)\s*-\s*(?:[0-9]+\s*-\s*ml|body[\s-]*(?:splash|cologne))", body_txt, re.I)
+            if not eng:
+                eng = re.search(r"\|\s*([^|\n]+?)\s*\|", body_txt)
+            if not eng:
+                eng = re.search(r"([A-Za-z][A-Za-z0-9 '’&.\-]+[A-Za-z0-9])", body_txt)
+            english = re.sub(r"\s+[0-9]+\s*$", "", eng.group(1).strip()) if eng else ""
+            out.append(dict(code=code, qty=qty, volume=int(v.group(1)) if v else None, english=english,
+                            text=english, body=body))
+    return out
+
+
+def _plain_items(reader):
+    import unicodedata
     text = "\n".join((pg.extract_text() or "") for pg in reader.pages)
-    text = unicodedata.normalize("NFKC", text).replace("‌", " ")
+    text = unicodedata.normalize("NFKC", text).replace("\u200c", " ")
     items, pos = [], 0
     for m in re.finditer(r"([0-9]+)\s*:?\s*بارکد\s*:?\s*([0-9]+)?", text):
         chunk = text[pos:m.start()]
@@ -3504,8 +3568,6 @@ def parse_order_pdf(path):
                           english=eng.group(1).strip() if eng else "",
                           text=re.sub(r"\s+", " ", " ".join(lines)).strip(),
                           body=bool(re.search(r"بادی|body|splash", chunk, re.I))))
-    # Body colognes are written "بادی کلون ۱۵۰ml" (Persian digits, no "-ml" slug). The plain text
-    # extraction drops those digits, so read the volumes again from the layout text, row by row.
     if any(it["volume"] is None for it in items):
         for it, (code, vol, body) in zip_by_code(items, _layout_volumes(reader)):
             if it["volume"] is None and vol:
